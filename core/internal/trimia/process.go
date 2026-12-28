@@ -258,9 +258,8 @@ func applyDefaults(opts ProcessOptions) ProcessOptions {
 		opts.RemoveFillerWords = true
 	}
 
-	if !opts.DetectLanguage && opts.Language == "" {
-		opts.DetectLanguage = true
-	}
+	// An explicit language always wins over detection.
+	opts.DetectLanguage = opts.Language == ""
 
 	return opts
 }

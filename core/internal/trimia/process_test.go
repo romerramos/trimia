@@ -428,3 +428,15 @@ func transcriptionResponseWithWords() *transcription.Transcription {
 		}},
 	}
 }
+
+func TestApplyDefaultsExplicitLanguageWinsOverDetection(t *testing.T) {
+	opts := applyDefaults(ProcessOptions{Language: "es", DetectLanguage: true})
+	if opts.DetectLanguage {
+		t.Fatal("DetectLanguage = true with an explicit language, want false")
+	}
+
+	opts = applyDefaults(ProcessOptions{})
+	if !opts.DetectLanguage {
+		t.Fatal("DetectLanguage = false without a language, want true")
+	}
+}
