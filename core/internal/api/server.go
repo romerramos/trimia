@@ -1,15 +1,14 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
-	"romerramos/trimia/internal/deepgram"
 	"romerramos/trimia/internal/transcription"
-	"romerramos/trimia/internal/whispercpp"
 )
 
 type Server struct {
@@ -23,21 +22,22 @@ type Server struct {
 }
 
 type Options struct {
-	Transcriber          transcription.Transcriber
-	TranscriberProvider  transcription.Provider
-	DeepgramAPIKey       string
-	WhisperCPPBinaryPath string
-	WhisperCPPModelPath  string
-	DataDir              string
-	UploadTokenSecret    string
-	AllowedOrigin        string
-	MaxUploadBytes       int64
-	LogFormat            LogFormat
+	Transcriber         transcription.Transcriber
+	TranscriberProvider transcription.Provider
+	DataDir             string
+	UploadTokenSecret   string
+	AllowedOrigin       string
+	MaxUploadBytes      int64
+	LogFormat           LogFormat
 }
 
 const defaultMaxUploadBytes int64 = 5 * 1024 * 1024 * 1024
 
 func NewServer(opts Options) (*Server, error) {
+	if opts.Transcriber == nil {
+		return nil, errors.New("transcriber is required")
+	}
+
 	dataDir := opts.DataDir
 	if dataDir == "" {
 		dataDir = filepath.Join(os.TempDir(), "trimia-api")
@@ -59,20 +59,9 @@ func NewServer(opts Options) (*Server, error) {
 		return nil, err
 	}
 
-	transcriberProvider := transcription.ProviderOrDefault(opts.TranscriberProvider)
-	transcriber := opts.Transcriber
-	if transcriber == nil {
-		switch transcriberProvider {
-		case transcription.ProviderDeepgram:
-			transcriber = deepgram.NewTranscriber(opts.DeepgramAPIKey)
-		default:
-			transcriber = whispercpp.NewTranscriber(whispercpp.Options{BinaryPath: opts.WhisperCPPBinaryPath, ModelPath: opts.WhisperCPPModelPath})
-		}
-	}
-
 	return &Server{
-		transcriber:         transcriber,
-		transcriberProvider: transcriberProvider,
+		transcriber:         opts.Transcriber,
+		transcriberProvider: transcription.ProviderOrDefault(opts.TranscriberProvider),
 		store:               store,
 		uploadTokenSecret:   opts.UploadTokenSecret,
 		allowedOrigin:       opts.AllowedOrigin,

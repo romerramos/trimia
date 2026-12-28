@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -8,20 +9,24 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"romerramos/trimia/internal/transcription"
 )
 
-func TestNewServerDoesNotRequireDeepgramAPIKey(t *testing.T) {
-	server, err := NewServer(Options{DataDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if server == nil {
-		t.Fatal("expected server")
+type stubTranscriber struct{}
+
+func (stubTranscriber) Transcribe(context.Context, transcription.TranscribeOptions) (*transcription.Transcription, error) {
+	return &transcription.Transcription{}, nil
+}
+
+func TestNewServerRequiresTranscriber(t *testing.T) {
+	if _, err := NewServer(Options{DataDir: t.TempDir()}); err == nil {
+		t.Fatal("NewServer without transcriber = nil error, want error")
 	}
 }
 
 func TestHealthEndpoint(t *testing.T) {
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: t.TempDir()})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +44,7 @@ func TestHealthEndpoint(t *testing.T) {
 }
 
 func TestCORSPreflight(t *testing.T) {
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: t.TempDir(), AllowedOrigin: "http://localhost:5173"})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir(), AllowedOrigin: "http://localhost:5173"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +67,7 @@ func TestCORSPreflight(t *testing.T) {
 }
 
 func TestCreateJobRejectsUnknownMedia(t *testing.T) {
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: t.TempDir()})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +91,7 @@ func TestSplitJobPath(t *testing.T) {
 
 func TestMediaSourceEndpoint(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +123,7 @@ func TestMediaSourceEndpoint(t *testing.T) {
 
 func TestMediaItemEndpointReturnsPreviewStatus(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +178,7 @@ func TestShouldCreatePreviewProxy(t *testing.T) {
 
 func TestMediaPreviewEndpointServesProxy(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +218,7 @@ func TestMediaPreviewEndpointServesProxy(t *testing.T) {
 
 func TestMediaPreviewEndpointFallsBackToSource(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +250,7 @@ func TestMediaPreviewEndpointFallsBackToSource(t *testing.T) {
 
 func TestMediaWaveformEndpointServesReadyWaveform(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +281,7 @@ func TestMediaWaveformEndpointServesReadyWaveform(t *testing.T) {
 }
 
 func TestMediaWaveformEndpointReturnsConflictWhenNotReady(t *testing.T) {
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: t.TempDir()})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +302,7 @@ func TestMediaWaveformEndpointReturnsConflictWhenNotReady(t *testing.T) {
 
 func TestStorePersistsMediaAndJobsAcrossServerRestart(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +345,7 @@ func TestStorePersistsMediaAndJobsAcrossServerRestart(t *testing.T) {
 	}
 	server.store.mu.Unlock()
 
-	restarted, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	restarted, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
