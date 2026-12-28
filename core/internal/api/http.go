@@ -2,8 +2,29 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 )
+
+// requestError is an error with the HTTP status to answer it with.
+type requestError struct {
+	status  int
+	message string
+}
+
+func (e *requestError) Error() string { return e.message }
+
+func badRequest(message string) error {
+	return &requestError{status: http.StatusBadRequest, message: message}
+}
+
+func notFound(message string) error {
+	return &requestError{status: http.StatusNotFound, message: message}
+}
+
+func conflict(message string) error {
+	return &requestError{status: http.StatusConflict, message: message}
+}
 
 func decodeJSON(r *http.Request, target any) error {
 	defer r.Body.Close()
@@ -26,6 +47,12 @@ func writeError(w http.ResponseWriter, status int, message string, err error) {
 	writeJSON(w, status, resp)
 }
 
-func methodNotAllowed(w http.ResponseWriter) {
-	writeError(w, http.StatusMethodNotAllowed, "method not allowed", nil)
+// writeRequestError answers with the status of a requestError, else 500.
+func writeRequestError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	var reqErr *requestError
+	if errors.As(err, &reqErr) {
+		status = reqErr.status
+	}
+	writeError(w, status, err.Error(), nil)
 }

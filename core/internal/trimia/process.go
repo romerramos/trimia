@@ -6,24 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
-	"romerramos/trimia/internal/deepgram"
-	"romerramos/trimia/pkg/ffmpeg"
-)
-
-const (
-	defaultPreRoll  = 0.03
-	defaultPostRoll = 0.06
-	defaultMergeGap = 0.12
+	"romerramos/trimia/internal/transcription"
 )
 
 type ProcessOptions struct {
 	InputPath  string
 	OutputPath string
 
-	DeepgramAPIKey string
+	Transcriber         transcription.Transcriber
+	TranscriberProvider transcription.Provider
 
 	RemoveSilence     bool
 	RemoveFillerWords bool
@@ -31,17 +24,18 @@ type ProcessOptions struct {
 	Language       string
 	DetectLanguage bool
 
-	PreRoll  *float64
-	PostRoll *float64
-	MergeGap *float64
+	// Cuts defaults to the DefaultCutStyle settings.
+	Cuts *CutSettings
 
 	Overwrite     bool
 	KeepTempFiles bool
 	LogDir        string
 	Progress      ProgressFunc
 	RenderMode    string
+	VideoEncoder  string
 	VideoPreset   string
 	VideoCRF      int
+	MaxHeight     int
 	AudioRate     string
 }
 
@@ -53,14 +47,15 @@ type Segment struct {
 	End      float64
 	Text     string
 	Included bool
-	Words    []deepgram.Word
+	Words    []transcription.Word
 }
 
 type AnalyzeOptions struct {
 	InputPath string
 	AudioPath string
 
-	DeepgramAPIKey string
+	Transcriber         transcription.Transcriber
+	TranscriberProvider transcription.Provider
 
 	RemoveSilence     bool
 	RemoveFillerWords bool
@@ -68,9 +63,8 @@ type AnalyzeOptions struct {
 	Language       string
 	DetectLanguage bool
 
-	PreRoll  *float64
-	PostRoll *float64
-	MergeGap *float64
+	// Cuts defaults to the DefaultCutStyle settings.
+	Cuts *CutSettings
 
 	KeepTempFiles bool
 	LogDir        string
@@ -78,13 +72,14 @@ type AnalyzeOptions struct {
 }
 
 type AnalysisResult struct {
-	InputPath string
-	AudioPath string
+	InputPath           string
+	AudioPath           string
+	TranscriberProvider transcription.Provider
 
 	OriginalTranscript string
 	CleanTranscript    string
 
-	FillerWords []deepgram.Word
+	FillerWords []transcription.Word
 	Segments    []Segment
 
 	InputDurationSeconds           float64
@@ -98,18 +93,19 @@ type RenderOptions struct {
 	OutputPath string
 	Segments   []Segment
 
-	PreRoll  *float64
-	PostRoll *float64
-	MergeGap *float64
+	// Cuts defaults to the DefaultCutStyle settings.
+	Cuts *CutSettings
 
 	Overwrite bool
 	LogDir    string
 	Progress  ProgressFunc
 
-	RenderMode  string
-	VideoPreset string
-	VideoCRF    int
-	AudioRate   string
+	RenderMode   string
+	VideoEncoder string
+	VideoPreset  string
+	VideoCRF     int
+	MaxHeight    int
+	AudioRate    string
 }
 
 type RenderResult struct {
@@ -123,14 +119,15 @@ type RenderResult struct {
 }
 
 type ProcessResult struct {
-	InputPath  string
-	OutputPath string
-	AudioPath  string
+	InputPath           string
+	OutputPath          string
+	AudioPath           string
+	TranscriberProvider transcription.Provider
 
 	OriginalTranscript string
 	CleanTranscript    string
 
-	FillerWords []deepgram.Word
+	FillerWords []transcription.Word
 	Segments    []Segment
 
 	InputDurationSeconds  float64
@@ -140,131 +137,101 @@ type ProcessResult struct {
 }
 
 func Process(ctx context.Context, opts ProcessOptions) (*ProcessResult, error) {
-	return newPipeline(opts.DeepgramAPIKey).Run(ctx, opts)
+	return newPipeline(opts.Transcriber).Run(ctx, opts)
 }
 
 func Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisResult, error) {
-	return newPipeline(opts.DeepgramAPIKey).Analyze(ctx, opts)
+	return newPipeline(opts.Transcriber).Analyze(ctx, opts)
 }
 
 func Render(ctx context.Context, opts RenderOptions) (*RenderResult, error) {
-	return newPipeline("").Render(ctx, opts)
+	return newPipeline(nil).Render(ctx, opts)
 }
 
 func validateProcessOptions(opts ProcessOptions) error {
-	if opts.InputPath == "" {
-		return errors.New("input path is required")
-	}
-
 	if opts.OutputPath == "" {
 		return errors.New("output path is required")
 	}
-
-	if opts.DeepgramAPIKey == "" {
-		return errors.New("deepgram api key is required")
-	}
-
-	if _, err := os.Stat(opts.InputPath); err != nil {
-		return fmt.Errorf("input file: %w", err)
-	}
-
-	return nil
+	return validateAnalyzeOptions(processToAnalyzeOptions(opts))
 }
 
 func validateAnalyzeOptions(opts AnalyzeOptions) error {
-	if opts.InputPath == "" {
-		return errors.New("input path is required")
+	if opts.Transcriber == nil {
+		return errors.New("transcriber is required")
 	}
-
-	if opts.DeepgramAPIKey == "" {
-		return errors.New("deepgram api key is required")
-	}
-
-	if _, err := os.Stat(opts.InputPath); err != nil {
-		return fmt.Errorf("input file: %w", err)
-	}
-
-	return nil
+	return validateInputPath(opts.InputPath)
 }
 
 func validateRenderOptions(opts RenderOptions) error {
-	if opts.InputPath == "" {
-		return errors.New("input path is required")
-	}
-
 	if opts.OutputPath == "" {
 		return errors.New("output path is required")
 	}
-
-	if len(includedSegments(opts.Segments)) == 0 {
+	if len(toFFmpegSegments(opts.Segments)) == 0 {
 		return errors.New("at least one included segment is required")
 	}
+	return validateInputPath(opts.InputPath)
+}
 
-	if _, err := os.Stat(opts.InputPath); err != nil {
+func validateInputPath(path string) error {
+	if path == "" {
+		return errors.New("input path is required")
+	}
+	if _, err := os.Stat(path); err != nil {
 		return fmt.Errorf("input file: %w", err)
 	}
-
 	return nil
 }
 
 func processToAnalyzeOptions(opts ProcessOptions) AnalyzeOptions {
 	return AnalyzeOptions{
-		InputPath:         opts.InputPath,
-		DeepgramAPIKey:    opts.DeepgramAPIKey,
-		RemoveSilence:     opts.RemoveSilence,
-		RemoveFillerWords: opts.RemoveFillerWords,
-		Language:          opts.Language,
-		DetectLanguage:    opts.DetectLanguage,
-		PreRoll:           opts.PreRoll,
-		PostRoll:          opts.PostRoll,
-		MergeGap:          opts.MergeGap,
-		KeepTempFiles:     opts.KeepTempFiles,
-		LogDir:            opts.LogDir,
-		Progress:          opts.Progress,
+		InputPath:           opts.InputPath,
+		Transcriber:         opts.Transcriber,
+		TranscriberProvider: opts.TranscriberProvider,
+		RemoveSilence:       opts.RemoveSilence,
+		RemoveFillerWords:   opts.RemoveFillerWords,
+		Language:            opts.Language,
+		DetectLanguage:      opts.DetectLanguage,
+		Cuts:                opts.Cuts,
+		KeepTempFiles:       opts.KeepTempFiles,
+		LogDir:              opts.LogDir,
+		Progress:            opts.Progress,
 	}
 }
 
 func processToRenderOptions(opts ProcessOptions, segments []Segment) RenderOptions {
 	return RenderOptions{
-		InputPath:   opts.InputPath,
-		OutputPath:  opts.OutputPath,
-		Segments:    segments,
-		PreRoll:     opts.PreRoll,
-		PostRoll:    opts.PostRoll,
-		MergeGap:    opts.MergeGap,
-		Overwrite:   opts.Overwrite,
-		LogDir:      opts.LogDir,
-		Progress:    opts.Progress,
-		RenderMode:  opts.RenderMode,
-		VideoPreset: opts.VideoPreset,
-		VideoCRF:    opts.VideoCRF,
-		AudioRate:   opts.AudioRate,
+		InputPath:    opts.InputPath,
+		OutputPath:   opts.OutputPath,
+		Segments:     segments,
+		Cuts:         opts.Cuts,
+		Overwrite:    opts.Overwrite,
+		LogDir:       opts.LogDir,
+		Progress:     opts.Progress,
+		RenderMode:   opts.RenderMode,
+		VideoEncoder: opts.VideoEncoder,
+		VideoPreset:  opts.VideoPreset,
+		VideoCRF:     opts.VideoCRF,
+		MaxHeight:    opts.MaxHeight,
+		AudioRate:    opts.AudioRate,
 	}
 }
 
-func applyDefaults(opts ProcessOptions) ProcessOptions {
+func applyDefaults(opts AnalyzeOptions) AnalyzeOptions {
+	opts.TranscriberProvider = transcription.ProviderOrDefault(opts.TranscriberProvider)
+
 	if !opts.RemoveSilence && !opts.RemoveFillerWords {
 		opts.RemoveSilence = true
 		opts.RemoveFillerWords = true
 	}
 
-	if !opts.DetectLanguage && opts.Language == "" {
-		opts.DetectLanguage = true
-	}
+	// An explicit language always wins over detection.
+	opts.DetectLanguage = opts.Language == ""
 
 	return opts
 }
 
-func valueOrDefault(value *float64, fallback float64) float64 {
-	if value == nil {
-		return fallback
-	}
-
-	return *value
-}
-
 func createTempAudioPath() (string, error) {
-	file, err := os.CreateTemp("", "trimia-audio-*.mp3")
+	file, err := os.CreateTemp("", "trimia-audio-*.wav")
 	if err != nil {
 		return "", fmt.Errorf("create temp audio file: %w", err)
 	}
@@ -281,89 +248,14 @@ func createTempAudioPath() (string, error) {
 	return path, nil
 }
 
-func toSegments(cleanSegments []deepgram.CleanSegment) []Segment {
-	segments := make([]Segment, 0, len(cleanSegments))
-	for i, segment := range cleanSegments {
-		segments = append(segments, Segment{
-			ID:       fmt.Sprintf("seg_%03d", i+1),
-			Start:    segment.Start,
-			End:      segment.End,
-			Text:     segment.Text,
-			Included: true,
-			Words:    segment.Words,
-		})
+// Removed returns how much shorter the output is than the input, in seconds
+// and as a percentage of the input.
+func Removed(inputSeconds, outputSeconds float64) (seconds, percent float64) {
+	seconds = inputSeconds - outputSeconds
+	if inputSeconds > 0 {
+		percent = seconds / inputSeconds * 100
 	}
-
-	return segments
-}
-
-func toFFmpegSegments(segments []Segment) []ffmpeg.Segment {
-	included := includedSegments(segments)
-	ffmpegSegments := make([]ffmpeg.Segment, 0, len(included))
-	for _, segment := range included {
-		ffmpegSegments = append(ffmpegSegments, ffmpeg.Segment{
-			Start: segment.Start,
-			End:   segment.End,
-		})
-	}
-
-	return ffmpegSegments
-}
-
-func includedSegments(segments []Segment) []Segment {
-	included := make([]Segment, 0, len(segments))
-	for _, segment := range segments {
-		if segment.Included {
-			included = append(included, segment)
-		}
-	}
-
-	return included
-}
-
-func estimateOutputDuration(segments []Segment, preRoll, postRoll, mergeGap float64) float64 {
-	ffmpegSegments := toFFmpegSegments(segments)
-	if len(ffmpegSegments) == 0 {
-		return 0
-	}
-
-	prepared := make([]ffmpeg.Segment, 0, len(ffmpegSegments))
-	for _, segment := range ffmpegSegments {
-		start := segment.Start - preRoll
-		if start < 0 {
-			start = 0
-		}
-		prepared = append(prepared, ffmpeg.Segment{Start: start, End: segment.End + postRoll})
-	}
-	sort.Slice(prepared, func(i, j int) bool {
-		return prepared[i].Start < prepared[j].Start
-	})
-
-	// This mirrors ffmpeg segment merging closely enough for UI estimates.
-	merged := make([]ffmpeg.Segment, 0, len(prepared))
-	for _, segment := range prepared {
-		if len(merged) == 0 {
-			merged = append(merged, segment)
-			continue
-		}
-
-		last := &merged[len(merged)-1]
-		if segment.Start <= last.End+mergeGap {
-			if segment.End > last.End {
-				last.End = segment.End
-			}
-			continue
-		}
-
-		merged = append(merged, segment)
-	}
-
-	duration := 0.0
-	for _, segment := range merged {
-		duration += segment.End - segment.Start
-	}
-
-	return duration
+	return seconds, percent
 }
 
 func DefaultOutputPath(inputPath string) string {

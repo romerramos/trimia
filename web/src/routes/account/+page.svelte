@@ -11,7 +11,7 @@
 	<title>Account | Trimia</title>
 </svelte:head>
 
-<main class="bg-background min-h-screen px-6 py-12">
+<main class="min-h-screen bg-background px-6 py-12">
 	<section class="mx-auto flex min-h-[calc(100vh-6rem)] w-full max-w-2xl items-center">
 		<Card.Root class="w-full">
 			<Card.Header>
@@ -19,7 +19,7 @@
 				<Card.Description>You are signed in and ready to upload videos to Trimia.</Card.Description>
 			</Card.Header>
 			<Card.Content class="space-y-4">
-				<div class="bg-muted/60 rounded-lg border p-4 text-sm">
+				<div class="rounded-lg border bg-muted/60 p-4 text-sm">
 					<p class="text-muted-foreground">User ID</p>
 					<p class="font-mono break-all">{data.user.id}</p>
 				</div>

@@ -138,7 +138,7 @@ echo "mediaId=$media_id"
 echo "Starting analysis"
 job_response="$(curl -fsS -X POST "$BASE_URL/api/jobs" \
   -H 'Content-Type: application/json' \
-  --data "{\"mediaId\":\"$media_id\",\"options\":{\"removeSilence\":true,\"removeFillerWords\":true,\"language\":\"\",\"detectLanguage\":true,\"preRoll\":0.03,\"postRoll\":0.06,\"mergeGap\":0.12}}")"
+  --data "{\"mediaId\":\"$media_id\",\"options\":{\"removeSilence\":true,\"removeFillerWords\":true,\"language\":\"\",\"detectLanguage\":true,\"cutStyle\":\"gentle\"}}")"
 job_id="$(printf '%s' "$job_response" | json_get jobId)"
 echo "jobId=$job_id"
 

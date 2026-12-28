@@ -10,11 +10,24 @@ export const load: PageServerLoad = (event) => {
 	return {};
 };
 
+function field(formData: FormData, name: string) {
+	return formData.get(name)?.toString() ?? '';
+}
+
+function authFailure(error: unknown, fallback: string) {
+	if (error instanceof APIError) {
+		return fail(400, { message: error.message || fallback });
+	}
+
+	console.error(fallback, error);
+	return fail(500, { message: `${fallback}. Try again later.` });
+}
+
 export const actions: Actions = {
 	signInEmail: async (event) => {
 		const formData = await event.request.formData();
-		const email = formData.get('email')?.toString() ?? '';
-		const password = formData.get('password')?.toString() ?? '';
+		const email = field(formData, 'email');
+		const password = field(formData, 'password');
 
 		try {
 			await auth.api.signInEmail({
@@ -25,22 +38,17 @@ export const actions: Actions = {
 				}
 			});
 		} catch (error) {
-			if (error instanceof APIError) {
-				return fail(400, { message: error.message || 'Signin failed' });
-			}
-
-			console.error('Unexpected sign-in error', error);
-			return fail(500, { message: error instanceof Error ? error.message : 'Unexpected error' });
+			return authFailure(error, 'Signin failed');
 		}
 
 		return redirect(302, '/upload');
 	},
 	signUpEmail: async (event) => {
 		const formData = await event.request.formData();
-		const email = formData.get('email')?.toString() ?? '';
-		const password = formData.get('password')?.toString() ?? '';
-		const confirmPassword = formData.get('confirmPassword')?.toString() ?? '';
-		const name = formData.get('name')?.toString() ?? '';
+		const email = field(formData, 'email');
+		const password = field(formData, 'password');
+		const confirmPassword = field(formData, 'confirmPassword');
+		const name = field(formData, 'name');
 
 		if (password !== confirmPassword) {
 			return fail(400, { message: 'Passwords do not match' });
@@ -60,12 +68,7 @@ export const actions: Actions = {
 				}
 			});
 		} catch (error) {
-			if (error instanceof APIError) {
-				return fail(400, { message: error.message || 'Registration failed' });
-			}
-
-			console.error('Unexpected registration error', error);
-			return fail(500, { message: error instanceof Error ? error.message : 'Unexpected error' });
+			return authFailure(error, 'Registration failed');
 		}
 
 		return redirect(302, '/upload');

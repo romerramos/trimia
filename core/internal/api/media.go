@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,16 +10,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"romerramos/trimia/pkg/ffmpeg"
 	"time"
+
+	"romerramos/trimia/pkg/ffmpeg"
 )
 
-func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if ok, reason := s.authorizeUpload(r); !ok {
 		s.logger.UploadRejected(reason)
 		writeError(w, http.StatusUnauthorized, "invalid upload token", nil)
@@ -31,87 +28,84 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "parse multipart upload", err)
 		return
 	}
-
-	file, header, err := nextFilePart(reader)
+	file, err := nextFilePart(reader)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "read file field", err)
 		return
 	}
 	defer file.Close()
 
-	id := newID("med")
-	filename := filepath.Base(header.Filename)
-	path := filepath.Join(s.store.dataDir, "uploads", id+filepath.Ext(filename))
-	out, err := os.Create(path)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "create upload", err)
-		return
+	media := mediaRecord{
+		ID:              newID("med"),
+		Filename:        filepath.Base(file.FileName()),
+		ContentType:     file.Header.Get("Content-Type"),
+		Status:          mediaReady,
+		PreviewStatus:   previewSkipped,
+		PreviewProgress: 100,
+		AudioStatus:     audioExtracting,
+		WaveformStatus:  waveformGenerating,
+		CreatedAt:       time.Now().UTC(),
 	}
+	createProxy := shouldCreatePreviewProxy(r)
+	if createProxy {
+		media.Status = previewProxying
+		media.PreviewStatus = previewProxying
+		media.PreviewProgress = 0
+	}
+	s.store.setMediaPaths(&media)
 
-	size, copyErr := io.Copy(out, file)
-	closeErr := out.Close()
-	if copyErr != nil {
+	saved := false
+	defer func() {
+		if !saved {
+			_ = os.Remove(media.Path)
+		}
+	}()
+
+	if media.SizeBytes, err = saveFile(media.Path, file); err != nil {
 		var maxBytesErr *http.MaxBytesError
-		if errors.As(copyErr, &maxBytesErr) {
-			writeError(w, http.StatusRequestEntityTooLarge, "upload too large", copyErr)
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload too large", err)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "save upload", copyErr)
+		writeError(w, http.StatusInternalServerError, "save upload", err)
 		return
 	}
-	if closeErr != nil {
-		writeError(w, http.StatusInternalServerError, "close upload", closeErr)
-		return
-	}
-
-	duration, err := ffmpeg.ProbeDuration(r.Context(), path)
-	if err != nil {
+	if media.DurationSeconds, err = ffmpeg.ProbeDuration(r.Context(), media.Path); err != nil {
 		writeError(w, http.StatusBadRequest, "probe uploaded media", err)
 		return
 	}
 
-	previewPath := filepath.Join(s.store.dataDir, "previews", id+".mp4")
-	audioPath := filepath.Join(s.store.dataDir, "audio", id+".mp3")
-	waveformPath := filepath.Join(s.store.dataDir, "waveforms", id+".json")
-	createProxy := shouldCreatePreviewProxy(r)
-	status := "ready"
-	previewStatus := "skipped"
-	previewProgress := 100.0
-	if createProxy {
-		status = "proxying"
-		previewStatus = "proxying"
-		previewProgress = 0
-	}
-
-	record := &mediaRecord{
-		ID:              id,
-		Filename:        filename,
-		ContentType:     header.Header.Get("Content-Type"),
-		SizeBytes:       size,
-		DurationSeconds: duration,
-		Status:          status,
-		PreviewStatus:   previewStatus,
-		PreviewProgress: previewProgress,
-		AudioStatus:     "extracting",
-		WaveformStatus:  "generating",
-		Path:            path,
-		AudioPath:       audioPath,
-		PreviewPath:     previewPath,
-		WaveformPath:    waveformPath,
-		CreatedAt:       time.Now().UTC(),
-	}
-
-	s.store.mu.Lock()
-	s.store.media[id] = record
-	_ = s.store.saveLocked()
-	s.store.mu.Unlock()
-	s.logger.UploadSaved(record)
+	saved = true
+	s.store.addMedia(media)
+	s.logger.UploadSaved(media)
 
 	if createProxy {
-		go s.runPreviewProxy(context.Background(), id)
+		go s.runPreviewProxy(context.Background(), media)
 	}
-	go s.runMediaAudioPreparation(context.Background(), id)
-	writeJSON(w, http.StatusCreated, record)
+	go s.runAudioPreparation(context.Background(), media)
+	writeJSON(w, http.StatusCreated, media)
+}
+
+func nextFilePart(reader *multipart.Reader) (*multipart.Part, error) {
+	for {
+		part, err := reader.NextPart()
+		if err != nil {
+			return nil, err
+		}
+		if part.FormName() == "file" {
+			return part, nil
+		}
+		_ = part.Close()
+	}
+}
+
+func saveFile(path string, source io.Reader) (int64, error) {
+	file, err := os.Create(path)
+	if err != nil {
+		return 0, err
+	}
+	size, copyErr := io.Copy(file, source)
+	return size, cmp.Or(copyErr, file.Close())
 }
 
 func shouldCreatePreviewProxy(r *http.Request) bool {
@@ -119,68 +113,58 @@ func shouldCreatePreviewProxy(r *http.Request) bool {
 	return value == "1" || value == "true"
 }
 
-func (s *Server) handleMediaItem(w http.ResponseWriter, r *http.Request) {
-	mediaID, action := splitMediaPath(r.URL.Path)
-	if mediaID == "" || action != "" {
-		writeError(w, http.StatusNotFound, "endpoint not found", nil)
-		return
-	}
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w)
-		return
-	}
-
-	media, ok := s.lookupMedia(mediaID)
-	if !ok {
-		writeError(w, http.StatusNotFound, "media not found", nil)
-		return
-	}
-
+func (s *Server) handleGetMedia(w http.ResponseWriter, _ *http.Request, media *mediaRecord) {
 	writeJSON(w, http.StatusOK, media)
 }
 
-func (s *Server) runPreviewProxy(ctx context.Context, mediaID string) {
-	media, ok := s.lookupMedia(mediaID)
-	if !ok {
-		return
-	}
-
+func (s *Server) runPreviewProxy(ctx context.Context, media mediaRecord) {
 	err := ffmpeg.CreatePreviewProxy(ctx, ffmpeg.PreviewProxyOptions{
 		InputPath:  media.Path,
 		OutputPath: media.PreviewPath,
 		Overwrite:  true,
 		Duration:   media.DurationSeconds,
-		Progress: func(percent float64) {
-			s.updateMediaPreviewProgress(mediaID, "proxying", percent, "")
-		},
+		Progress:   func(percent float64) { s.store.trackPreview(media.ID, percent) },
 	})
-	if err != nil {
-		s.updateMediaPreviewProgress(mediaID, "preview_failed", 100, err.Error())
-		return
-	}
-
-	s.updateMediaPreviewProgress(mediaID, "preview_ready", 100, "")
+	s.store.updateMedia(media.ID, func(media *mediaRecord) {
+		media.PreviewStatus = previewReady
+		if err != nil {
+			media.PreviewStatus = previewFailed
+			media.PreviewError = err.Error()
+		}
+		media.Status = media.PreviewStatus
+		media.PreviewProgress = 100
+	})
 }
 
-func (s *Server) runMediaAudioPreparation(ctx context.Context, mediaID string) {
-	media, ok := s.lookupMedia(mediaID)
-	if !ok {
-		return
-	}
-
-	if err := ffmpeg.ExtractAudio(ctx, ffmpeg.ExtractAudioOptions{
+// runAudioPreparation extracts the audio for the transcription and draws its waveform.
+func (s *Server) runAudioPreparation(ctx context.Context, media mediaRecord) {
+	err := ffmpeg.ExtractAudio(ctx, ffmpeg.ExtractAudioOptions{
 		InputPath:  media.Path,
 		OutputPath: media.AudioPath,
 		Overwrite:  true,
 		Duration:   media.DurationSeconds,
-	}); err != nil {
-		s.updateMediaAudioStatus(mediaID, "audio_failed", err.Error())
-		s.updateMediaWaveformStatus(mediaID, "waveform_failed", "audio extraction failed: "+err.Error())
+	})
+	s.store.updateMedia(media.ID, func(media *mediaRecord) {
+		media.AudioStatus = audioReady
+		if err != nil {
+			media.AudioStatus = audioFailed
+			media.AudioError = err.Error()
+			media.WaveformStatus = waveformFailed
+			media.WaveformError = "audio extraction failed: " + err.Error()
+		}
+	})
+	if err != nil {
 		return
 	}
 
-	s.updateMediaAudioStatus(mediaID, "audio_ready", "")
-	s.runWaveformGeneration(ctx, mediaID)
+	err = generateWaveform(ctx, media)
+	s.store.updateMedia(media.ID, func(media *mediaRecord) {
+		media.WaveformStatus = waveformReady
+		if err != nil {
+			media.WaveformStatus = waveformFailed
+			media.WaveformError = err.Error()
+		}
+	})
 }
 
 type waveformResponse struct {
@@ -190,64 +174,26 @@ type waveformResponse struct {
 	Peaks            [][]float64 `json:"peaks"`
 }
 
-func (s *Server) runWaveformGeneration(ctx context.Context, mediaID string) {
-	media, ok := s.lookupMedia(mediaID)
-	if !ok {
-		return
-	}
-
-	if media.AudioStatus != "audio_ready" {
-		s.updateMediaWaveformStatus(mediaID, "waveform_failed", "audio is not ready")
-		return
-	}
-
+func generateWaveform(ctx context.Context, media mediaRecord) error {
 	waveform, err := ffmpeg.GenerateWaveform(ctx, ffmpeg.WaveformOptions{InputPath: media.AudioPath})
 	if err != nil {
-		s.updateMediaWaveformStatus(mediaID, "waveform_failed", err.Error())
-		return
+		return err
 	}
 
-	file, err := os.Create(media.WaveformPath)
-	if err != nil {
-		s.updateMediaWaveformStatus(mediaID, "waveform_failed", err.Error())
-		return
-	}
-	encodeErr := json.NewEncoder(file).Encode(waveformResponse{
+	contents, err := json.Marshal(waveformResponse{
 		MediaID:          media.ID,
 		DurationSeconds:  media.DurationSeconds,
 		SamplesPerSecond: waveform.SamplesPerSecond,
 		Peaks:            waveform.Peaks,
 	})
-	closeErr := file.Close()
-	if encodeErr != nil {
-		s.updateMediaWaveformStatus(mediaID, "waveform_failed", encodeErr.Error())
-		return
+	if err != nil {
+		return err
 	}
-	if closeErr != nil {
-		s.updateMediaWaveformStatus(mediaID, "waveform_failed", closeErr.Error())
-		return
-	}
-
-	s.updateMediaWaveformStatus(mediaID, "waveform_ready", "")
+	return os.WriteFile(media.WaveformPath, contents, 0o644)
 }
 
-func (s *Server) handleMediaWaveform(w http.ResponseWriter, r *http.Request) {
-	mediaID, action := splitMediaPath(r.URL.Path)
-	if mediaID == "" || action != "waveform" {
-		writeError(w, http.StatusNotFound, "endpoint not found", nil)
-		return
-	}
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w)
-		return
-	}
-
-	media, ok := s.lookupMedia(mediaID)
-	if !ok {
-		writeError(w, http.StatusNotFound, "media not found", nil)
-		return
-	}
-	if media.WaveformStatus != "waveform_ready" {
+func (s *Server) handleMediaWaveform(w http.ResponseWriter, r *http.Request, media *mediaRecord) {
+	if media.WaveformStatus != waveformReady {
 		writeError(w, http.StatusConflict, "waveform is not ready", nil)
 		return
 	}
@@ -256,53 +202,20 @@ func (s *Server) handleMediaWaveform(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, media.WaveformPath)
 }
 
-func (s *Server) handleMediaSource(w http.ResponseWriter, r *http.Request) {
-	mediaID, action := splitMediaPath(r.URL.Path)
-	if mediaID == "" || (action != "source" && action != "preview") {
-		writeError(w, http.StatusNotFound, "endpoint not found", nil)
-		return
+func (s *Server) handleMediaSource(w http.ResponseWriter, r *http.Request, media *mediaRecord) {
+	if media.ContentType != "" {
+		w.Header().Set("Content-Type", media.ContentType)
 	}
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w)
-		return
-	}
-
-	media, ok := s.lookupMedia(mediaID)
-	if !ok {
-		writeError(w, http.StatusNotFound, "media not found", nil)
-		return
-	}
-
-	path := media.Path
-	contentType := media.ContentType
-	if action == "preview" && media.PreviewPath != "" {
-		if _, err := os.Stat(media.PreviewPath); err == nil {
-			path = media.PreviewPath
-			contentType = "video/mp4"
-		}
-	}
-
-	if contentType != "" {
-		w.Header().Set("Content-Type", contentType)
-	}
-	http.ServeFile(w, r, path)
+	http.ServeFile(w, r, media.Path)
 }
 
-func nextFilePart(reader *multipart.Reader) (*multipart.Part, *multipart.FileHeader, error) {
-	for {
-		part, err := reader.NextPart()
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if part.FormName() != "file" {
-			_ = part.Close()
-			continue
-		}
-
-		return part, &multipart.FileHeader{
-			Filename: part.FileName(),
-			Header:   part.Header,
-		}, nil
+// handleMediaPreview serves the preview proxy, or the upload when there is none.
+func (s *Server) handleMediaPreview(w http.ResponseWriter, r *http.Request, media *mediaRecord) {
+	if _, err := os.Stat(media.PreviewPath); media.PreviewPath == "" || err != nil {
+		s.handleMediaSource(w, r, media)
+		return
 	}
+
+	w.Header().Set("Content-Type", "video/mp4")
+	http.ServeFile(w, r, media.PreviewPath)
 }

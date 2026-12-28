@@ -10,22 +10,6 @@ export function findPreviewIndex(ranges: segments.PreviewRange[], time: number) 
 	return next === -1 ? 0 : next;
 }
 
-export function previewTimeFromSourceTime(ranges: segments.PreviewRange[], sourceTime: number) {
-	let elapsed = 0;
-
-	for (const range of ranges) {
-		if (sourceTime < range.start) {
-			return elapsed;
-		}
-		if (sourceTime <= range.end) {
-			return elapsed + sourceTime - range.start;
-		}
-		elapsed += range.end - range.start;
-	}
-
-	return elapsed;
-}
-
 export function playbackStart(ranges: segments.PreviewRange[], currentTime: number) {
 	const index = findPreviewIndex(ranges, currentTime);
 	const range = ranges[index];
@@ -42,17 +26,13 @@ export function nextPlaybackTick(
 	currentTime: number
 ) {
 	const range = ranges[activeIndex];
-	if (!range) {
-		return { action: 'stop' as const };
-	}
-
-	if (currentTime < range.end) {
+	if (range && currentTime < range.end) {
 		return { action: 'continue' as const };
 	}
 
 	const next = ranges[activeIndex + 1];
-	if (!next) {
-		return { action: 'finish' as const, time: range.end };
+	if (!range || !next) {
+		return { action: 'stop' as const };
 	}
 
 	return { action: 'next' as const, index: activeIndex + 1, time: next.start };

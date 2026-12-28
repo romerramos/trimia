@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type * as segments from '$lib/concepts/video/segments';
+	import * as segments from '$lib/concepts/video/segments';
 	import type * as core from '$lib/concepts/core';
 	import * as Card from '$lib/components/ui/card/index.js';
 	import { formatTime } from '../helpers';
@@ -7,20 +7,26 @@
 	import TimelineBar from './TimelineBar.svelte';
 	import TimelineWaveform from './TimelineWaveform.svelte';
 	import TimelineZoomControl from './TimelineZoomControl.svelte';
-	import { contentWidth, itemWidth, playheadLeft, resolveAcceptedDragTime } from './helpers';
+	import {
+		contentWidth,
+		itemWidth,
+		playheadLeft,
+		rangeStyle,
+		resolveAcceptedDragTime,
+		zoomedPixelsPerSecond
+	} from './helpers';
 	import type { TimelineItem, TimelineZoom } from './types';
-
-	const pixelsPerSecond = 48;
 
 	let {
 		items,
 		waveform,
 		previewRanges,
 		duration,
-		acceptedCount,
-		removedCount,
+		trimmedDuration,
+		removedDuration,
 		currentSourceTime,
 		playingPreview,
+		saving,
 		savingSegmentId,
 		onSeek,
 		onAddGap,
@@ -32,10 +38,11 @@
 		waveform?: core.Waveform;
 		previewRanges: segments.PreviewRange[];
 		duration: number;
-		acceptedCount: number;
-		removedCount: number;
+		trimmedDuration: number;
+		removedDuration: number;
 		currentSourceTime: number;
 		playingPreview: boolean;
+		saving: boolean;
 		savingSegmentId: string;
 		onSeek: (time: number) => void;
 		onAddGap: (item: TimelineItem) => void;
@@ -44,23 +51,22 @@
 		onRefresh: () => void;
 	} = $props();
 
-	let zoom = $state<TimelineZoom>('fit');
-	let timelineElement = $state<HTMLDivElement>();
+	let zoom = $state<TimelineZoom>('playhead');
 	let scrollElement = $state<HTMLDivElement>();
 	let draggingPlayhead = $state(false);
-	let lastDragSourceTime = $state(0);
+	let dragSourceTime = $state(0);
+	let lastDragClientX = $state(0);
 
+	const pixelsPerSecond = $derived(zoomedPixelsPerSecond(duration));
+	const dragPixelsPerSecond = $derived(pixelsPerSecond * 1.4);
 	const timelineContentWidth = $derived(contentWidth(duration, zoom, pixelsPerSecond));
+	const removedRanges = $derived(segments.removedRanges(previewRanges, duration));
 	const playheadPosition = $derived(
 		playheadLeft(currentSourceTime, duration, zoom, pixelsPerSecond)
 	);
 
 	$effect(() => {
-		if (zoom !== 'playhead' || !scrollElement || duration <= 0) {
-			return;
-		}
-
-		if (playingPreview || draggingPlayhead) {
+		if (playingPreview) {
 			centerOnTime(currentSourceTime);
 		}
 	});
@@ -73,33 +79,39 @@
 	}
 
 	function startDrag(event: PointerEvent) {
-		if (!timelineElement || previewRanges.length === 0) {
+		if (previewRanges.length === 0) {
 			return;
 		}
 
 		draggingPlayhead = true;
-		lastDragSourceTime = currentSourceTime;
+		dragSourceTime = currentSourceTime;
+		lastDragClientX = event.clientX;
 		(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-		drag(event);
 	}
 
 	function drag(event: PointerEvent) {
-		if (!draggingPlayhead || !timelineElement || duration <= 0) {
+		if (!draggingPlayhead || duration <= 0) {
 			return;
 		}
 
-		const rect = timelineElement.getBoundingClientRect();
-		const percent = Math.min(Math.max((event.clientX - rect.left) / rect.width, 0), 1);
-		const rawTime = percent * duration;
+		const deltaPixels = event.clientX - lastDragClientX;
+		if (deltaPixels === 0) {
+			return;
+		}
+
+		const rawTime = Math.min(
+			Math.max(dragSourceTime + deltaPixels / dragPixelsPerSecond, 0),
+			duration
+		);
 		const resolvedTime = resolveAcceptedDragTime(
 			previewRanges,
 			rawTime,
-			rawTime >= lastDragSourceTime ? 'forward' : 'backward'
+			deltaPixels > 0 ? 'forward' : 'backward'
 		);
 
 		onDragTime(resolvedTime);
-		lastDragSourceTime = rawTime;
-		centerOnTime(resolvedTime);
+		dragSourceTime = resolvedTime;
+		lastDragClientX = event.clientX;
 	}
 
 	function endDrag(event: PointerEvent) {
@@ -127,9 +139,8 @@
 		{#if items.length > 0}
 			<div class="flex flex-wrap items-center gap-3 text-sm">
 				<div class="flex flex-wrap gap-3 text-muted-foreground">
-					<span>{acceptedCount} accepted</span>
-					<span>{removedCount} removed gaps</span>
-					<span>{formatTime(duration)} source</span>
+					<span>{formatTime(removedDuration)} trimmed</span>
+					<span>{formatTime(trimmedDuration)} final</span>
 				</div>
 				<TimelineZoomControl {zoom} onChange={setZoom} />
 			</div>
@@ -145,11 +156,7 @@
 						'w-full'
 					].join(' ')}
 				>
-					<div
-						bind:this={timelineElement}
-						class="relative pt-3"
-						style={`width: ${timelineContentWidth}`}
-					>
+					<div class="relative pt-3" style={`width: ${timelineContentWidth}`}>
 						<div
 							class="absolute top-0 bottom-0 z-10 -translate-x-1/2"
 							style={`left: ${playheadPosition}`}
@@ -174,11 +181,18 @@
 									{item}
 									{index}
 									width={itemWidth(item, duration, zoom, pixelsPerSecond)}
+									{saving}
 									{savingSegmentId}
 									{onSeek}
 									{onAddGap}
 									{onToggleSegment}
 								/>
+							{/each}
+							{#each removedRanges as range (range.start)}
+								<div
+									class="pointer-events-none absolute inset-y-0 z-[2] bg-destructive/25"
+									style={rangeStyle(range, duration, zoom, pixelsPerSecond)}
+								></div>
 							{/each}
 						</div>
 					</div>

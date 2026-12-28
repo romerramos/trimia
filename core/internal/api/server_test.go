@@ -1,6 +1,9 @@
 package api
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -8,17 +11,25 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"romerramos/trimia/internal/transcription"
+	"romerramos/trimia/internal/trimia"
 )
 
-func TestNewServerRequiresDeepgramAPIKey(t *testing.T) {
-	_, err := NewServer(Options{DataDir: t.TempDir()})
-	if err == nil {
-		t.Fatal("expected error")
+type stubTranscriber struct{}
+
+func (stubTranscriber) Transcribe(context.Context, transcription.TranscribeOptions) (*transcription.Transcription, error) {
+	return &transcription.Transcription{}, nil
+}
+
+func TestNewServerRequiresTranscriber(t *testing.T) {
+	if _, err := NewServer(Options{DataDir: t.TempDir()}); err == nil {
+		t.Fatal("NewServer without transcriber = nil error, want error")
 	}
 }
 
 func TestHealthEndpoint(t *testing.T) {
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: t.TempDir()})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +47,7 @@ func TestHealthEndpoint(t *testing.T) {
 }
 
 func TestCORSPreflight(t *testing.T) {
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: t.TempDir(), AllowedOrigin: "http://localhost:5173"})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir(), AllowedOrigin: "http://localhost:5173"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +70,7 @@ func TestCORSPreflight(t *testing.T) {
 }
 
 func TestCreateJobRejectsUnknownMedia(t *testing.T) {
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: t.TempDir()})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,16 +85,68 @@ func TestCreateJobRejectsUnknownMedia(t *testing.T) {
 	}
 }
 
-func TestSplitJobPath(t *testing.T) {
-	jobID, action := splitJobPath("/api/jobs/job_123/segments")
-	if jobID != "job_123" || action != "segments" {
-		t.Fatalf("got jobID=%q action=%q", jobID, action)
+func TestListJobsIncludesMediaSummary(t *testing.T) {
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	server.store.mu.Lock()
+	server.store.media["med_test"] = &mediaRecord{
+		ID:              "med_test",
+		Filename:        "source.mp4",
+		ContentType:     "video/mp4",
+		DurationSeconds: 12,
+		Status:          "ready",
+		PreviewStatus:   "skipped",
+		WaveformStatus:  "waveform_ready",
+		CreatedAt:       now,
+	}
+	server.store.jobs["job_old"] = &jobRecord{
+		ID:        "job_old",
+		MediaID:   "med_test",
+		Status:    "awaiting_confirmation",
+		Phase:     "analysis_complete",
+		Progress:  100,
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now.Add(-time.Hour),
+	}
+	server.store.jobs["job_new"] = &jobRecord{
+		ID:        "job_new",
+		MediaID:   "med_test",
+		Status:    "running",
+		Phase:     "transcribing",
+		Progress:  50,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	server.store.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/jobs", nil)
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	var resp listJobsResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Jobs) != 2 {
+		t.Fatalf("jobs length = %d, want 2", len(resp.Jobs))
+	}
+	if resp.Jobs[0].ID != "job_new" {
+		t.Fatalf("first job = %q, want job_new", resp.Jobs[0].ID)
+	}
+	if resp.Jobs[0].Media == nil || resp.Jobs[0].Media.Filename != "source.mp4" {
+		t.Fatalf("media summary = %#v", resp.Jobs[0].Media)
 	}
 }
 
 func TestMediaSourceEndpoint(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +178,7 @@ func TestMediaSourceEndpoint(t *testing.T) {
 
 func TestMediaItemEndpointReturnsPreviewStatus(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +233,7 @@ func TestShouldCreatePreviewProxy(t *testing.T) {
 
 func TestMediaPreviewEndpointServesProxy(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +242,7 @@ func TestMediaPreviewEndpointServesProxy(t *testing.T) {
 	if err := os.WriteFile(sourcePath, []byte("source bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	previewPath := filepath.Join(server.PreviewsDir(), "med_test.mp4")
+	previewPath := filepath.Join(dataDir, previewsDir, "med_test.mp4")
 	if err := os.WriteFile(previewPath, []byte("preview bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +273,7 @@ func TestMediaPreviewEndpointServesProxy(t *testing.T) {
 
 func TestMediaPreviewEndpointFallsBackToSource(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,12 +305,12 @@ func TestMediaPreviewEndpointFallsBackToSource(t *testing.T) {
 
 func TestMediaWaveformEndpointServesReadyWaveform(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	waveformPath := filepath.Join(server.WaveformsDir(), "med_test.json")
+	waveformPath := filepath.Join(dataDir, waveformsDir, "med_test.json")
 	if err := os.WriteFile(waveformPath, []byte(`{"mediaId":"med_test","peaks":[[-1,1]]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +336,7 @@ func TestMediaWaveformEndpointServesReadyWaveform(t *testing.T) {
 }
 
 func TestMediaWaveformEndpointReturnsConflictWhenNotReady(t *testing.T) {
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: t.TempDir()})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +357,7 @@ func TestMediaWaveformEndpointReturnsConflictWhenNotReady(t *testing.T) {
 
 func TestStorePersistsMediaAndJobsAcrossServerRestart(t *testing.T) {
 	dataDir := t.TempDir()
-	server, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,9 +378,9 @@ func TestStorePersistsMediaAndJobsAcrossServerRestart(t *testing.T) {
 		AudioStatus:     "audio_ready",
 		WaveformStatus:  "waveform_ready",
 		Path:            mediaPath,
-		AudioPath:       filepath.Join(server.AudioDir(), "med_test.mp3"),
-		PreviewPath:     filepath.Join(server.PreviewsDir(), "med_test.mp4"),
-		WaveformPath:    filepath.Join(server.WaveformsDir(), "med_test.json"),
+		AudioPath:       filepath.Join(dataDir, audioDir, "med_test.wav"),
+		PreviewPath:     filepath.Join(dataDir, previewsDir, "med_test.mp4"),
+		WaveformPath:    filepath.Join(dataDir, waveformsDir, "med_test.json"),
 		CreatedAt:       time.Now().UTC(),
 	}
 	server.store.jobs["job_test"] = &jobRecord{
@@ -337,18 +400,99 @@ func TestStorePersistsMediaAndJobsAcrossServerRestart(t *testing.T) {
 	}
 	server.store.mu.Unlock()
 
-	restarted, err := NewServer(Options{DeepgramAPIKey: "test-key", DataDir: dataDir})
+	restarted, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: dataDir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := restarted.lookupMedia("med_test"); !ok {
+	if _, ok := restarted.store.lookupMedia("med_test"); !ok {
 		t.Fatal("media was not restored")
 	}
-	job, ok := restarted.lookupJob("job_test")
+	job, ok := restarted.store.lookupJob("job_test")
 	if !ok {
 		t.Fatal("job was not restored")
 	}
 	if job.Version != 1 || len(job.Segments) != 1 {
 		t.Fatalf("restored job = %#v", job)
+	}
+}
+
+func TestNormalizeSegmentResponsesClampsOverlaps(t *testing.T) {
+	segments := normalizeSegments([]segmentResponse{
+		{ID: "seg_1", Start: 10, End: 12, Included: true},
+		{ID: "seg_2", Start: 11.5, End: 13, Included: true},
+	})
+
+	if len(segments) != 2 {
+		t.Fatalf("segments len = %d, want 2: %#v", len(segments), segments)
+	}
+	if segments[0].Start != 10 || segments[0].End != 11.5 {
+		t.Fatalf("first segment = %#v, want start 10 end 11.5", segments[0])
+	}
+	if segments[1].Start != 11.5 || segments[1].End != 13 {
+		t.Fatalf("second segment = %#v, want start 11.5 end 13", segments[1])
+	}
+}
+
+func TestNormalizeSegmentResponsesDropsCoveredSegments(t *testing.T) {
+	segments := normalizeSegments([]segmentResponse{
+		{ID: "seg_1", Start: 10, End: 12, Included: true},
+		{ID: "seg_2", Start: 10, End: 13, Included: true},
+	})
+
+	if len(segments) != 1 {
+		t.Fatalf("segments len = %d, want 1: %#v", len(segments), segments)
+	}
+	if segments[0].ID != "seg_2" || segments[0].Start != 10 || segments[0].End != 13 {
+		t.Fatalf("segment = %#v, want seg_2 from 10 to 13", segments[0])
+	}
+}
+
+func TestSegmentsEndpointReturnsPiecesAndChangesCutStyle(t *testing.T) {
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	segments := []segmentResponse{
+		{ID: "seg_1", Start: 1, End: 3, Included: true},
+		{ID: "seg_2", Start: 3.4, End: 6, Included: true},
+		{ID: "seg_3", Start: 8, End: 9, Included: false},
+	}
+	server.store.jobs["job_test"] = &jobRecord{
+		ID:       "job_test",
+		Status:   "awaiting_confirmation",
+		Version:  1,
+		Segments: segments,
+		Analysis: &analysisResponse{InputDurationSeconds: 10},
+	}
+	handler := server.Handler()
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/jobs/job_test/segments", nil))
+	var got segmentsResponse
+	if err := json.NewDecoder(recorder.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	// gentle keeps the 0.4 s pause, so both included segments form one piece.
+	if got.CutStyle != trimia.DefaultCutStyle || len(got.CutStyles) != len(trimia.CutStyles) || len(got.Pieces) != 1 {
+		t.Fatalf("segments response = %+v", got)
+	}
+
+	body, _ := json.Marshal(updateSegmentsRequest{BaseVersion: 1, Segments: segments, CutStyle: "tight"})
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPut, "/api/jobs/job_test/segments", bytes.NewReader(body)))
+	var updated updateSegmentsResponse
+	if err := json.NewDecoder(recorder.Body).Decode(&updated); err != nil {
+		t.Fatal(err)
+	}
+	// tight cuts the pause.
+	if updated.CutStyle != "tight" || len(updated.Pieces) != 2 || updated.Version != 2 {
+		t.Fatalf("update response = %+v", updated)
+	}
+
+	body, _ = json.Marshal(updateSegmentsRequest{BaseVersion: 2, Segments: segments, CutStyle: "wild"})
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPut, "/api/jobs/job_test/segments", bytes.NewReader(body)))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("unknown cut style status = %d, want 400", recorder.Code)
 	}
 }

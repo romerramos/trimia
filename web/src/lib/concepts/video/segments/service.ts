@@ -1,21 +1,11 @@
 import type { ManualInput, PreviewRange, Segment } from './types';
 
-const defaultPreviewRangeOptions = {
-	preRoll: 0.03,
-	postRoll: 0.06,
-	mergeGap: 0.12
-};
-
 export function sortByStart(segments: Segment[]) {
 	return segments.toSorted((a, b) => a.start - b.start);
 }
 
 export function included(segments: Segment[]) {
 	return segments.filter((segment) => segment.included);
-}
-
-export function includedCount(segments: Segment[]) {
-	return included(segments).length;
 }
 
 export function duration(segments: Segment[]) {
@@ -44,31 +34,20 @@ export function insert(segments: Segment[], segment: Segment) {
 	return sortByStart([...segments, segment]);
 }
 
-export function previewRanges(
-	segments: Segment[],
-	options: { preRoll: number; postRoll: number; mergeGap: number } = defaultPreviewRangeOptions
-) {
-	const ranges = included(segments)
-		.map((segment) => ({
-			id: segment.id,
-			start: Math.max(0, segment.start - options.preRoll),
-			end: segment.end + options.postRoll
-		}))
-		.toSorted((a, b) => a.start - b.start);
-
-	const merged: PreviewRange[] = [];
-	for (const range of ranges) {
-		const last = merged.at(-1);
-		if (last && range.start <= last.end + options.mergeGap) {
-			last.end = Math.max(last.end, range.end);
-			last.id = `${last.id}-${range.id}`;
-			continue;
+// removedRanges returns the parts of the input between the kept ranges.
+export function removedRanges(kept: PreviewRange[], duration: number) {
+	const removed: PreviewRange[] = [];
+	let cursor = 0;
+	for (const range of kept) {
+		if (range.start > cursor) {
+			removed.push({ start: cursor, end: range.start });
 		}
-
-		merged.push({ ...range });
+		cursor = Math.max(cursor, range.end);
 	}
-
-	return merged;
+	if (cursor < duration) {
+		removed.push({ start: cursor, end: duration });
+	}
+	return removed;
 }
 
 export function previewDuration(ranges: PreviewRange[]) {

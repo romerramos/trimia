@@ -59,11 +59,12 @@ export function contextMenuLabel(item: TimelineItem) {
 	return item.included ? 'Remove from cut' : 'Add to cut';
 }
 
+// Bars only mark what can be edited; the removed overlay shows what the render cuts.
 export function itemClass(item: TimelineItem, savingSegmentId: string) {
 	return [
-		item.included
-			? 'bg-transparent hover:bg-foreground/10'
-			: 'bg-destructive/25 hover:bg-destructive/35',
+		item.kind === 'segment' && !item.included
+			? 'bg-foreground/15 hover:bg-foreground/25'
+			: 'bg-transparent hover:bg-foreground/10',
 		item.edited ? 'opacity-65 ring-1 ring-inset ring-primary/50' : '',
 		savingSegmentId === item.segmentId ? 'opacity-50' : '',
 		'h-full w-full transition focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
@@ -87,8 +88,33 @@ export function itemWidth(
 	return `${((item.end - item.start) / duration) * 100}%`;
 }
 
+export function rangeStyle(
+	range: segments.PreviewRange,
+	duration: number,
+	zoom: TimelineZoom,
+	pixelsPerSecond: number
+) {
+	if (zoom === 'playhead') {
+		return `left: ${range.start * pixelsPerSecond}px; width: ${(range.end - range.start) * pixelsPerSecond}px`;
+	}
+
+	if (duration <= 0) {
+		return 'left: 0; width: 0';
+	}
+
+	return `left: ${(range.start / duration) * 100}%; width: ${((range.end - range.start) / duration) * 100}%`;
+}
+
+// Short videos are stretched to a minimum width. Everything drawn on the track has to use
+// this one scale, or it drifts away from the waveform.
+export function zoomedPixelsPerSecond(duration: number) {
+	const base = 48;
+	const minimumTrackWidth = 960;
+	return duration > 0 ? Math.max(base, minimumTrackWidth / duration) : base;
+}
+
 export function contentWidth(duration: number, zoom: TimelineZoom, pixelsPerSecond: number) {
-	return zoom === 'fit' ? '100%' : `${Math.max(duration * pixelsPerSecond, 960)}px`;
+	return zoom === 'fit' ? '100%' : `${duration * pixelsPerSecond}px`;
 }
 
 export function playheadLeft(

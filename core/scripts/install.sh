@@ -106,6 +106,5 @@ case ":$PATH:" in
     echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
     ;;
 esac
-echo "Run: trimia --version"
-echo "Note: Trimia needs ffmpeg/ffprobe and a Deepgram API key to process videos."
-echo "Create a Deepgram account to get an API key, then run: trimia connect"
+echo "Next, run: trimia setup"
+echo "The setup wizard checks ffmpeg and installs a transcription provider."

@@ -21,6 +21,8 @@ export type Job = {
 	status: string;
 	phase: string;
 	progress: number;
+	cutStyle: string;
+	render?: Render;
 	analysis?: {
 		inputDurationSeconds: number;
 		estimatedOutputDurationSeconds: number;
@@ -35,10 +37,43 @@ export type Job = {
 	updatedAt: string;
 };
 
+export type Render = {
+	renderId: string;
+	status: string;
+	phase: string;
+	progress: number;
+	error?: string;
+	result?: {
+		filename: string;
+		downloadUrl: string;
+		inputDurationSeconds: number;
+		outputDurationSeconds: number;
+		removedSeconds: number;
+		removedPercent: number;
+	};
+};
+
+export type CutStyle = {
+	name: string;
+	description: string;
+};
+
+export type JobSummary = Job & {
+	filename?: string;
+	media?: Media;
+};
+
+export type JobsResponse = {
+	jobs: JobSummary[];
+};
+
 export type SegmentsResponse = {
 	jobId: string;
 	version: number;
 	segments: segments.Segment[];
+	cutStyle: string;
+	cutStyles: CutStyle[];
+	pieces: segments.PreviewRange[];
 };
 
 export type Waveform = {
@@ -51,10 +86,18 @@ export type Waveform = {
 export type SaveSegmentsInput = {
 	baseVersion: number;
 	segments: segments.Segment[];
+	cutStyle?: string;
 };
 
 export type SaveSegmentsResponse = {
 	version: number;
+	cutStyle: string;
+	pieces: segments.PreviewRange[];
+};
+
+export type RenderInput = {
+	segmentVersion: number;
+	maxHeight: number;
 };
 
 export type CreateJobResponse = Job;

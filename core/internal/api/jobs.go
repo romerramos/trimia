@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -9,173 +10,133 @@ import (
 	"romerramos/trimia/internal/trimia"
 )
 
-func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-
+func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	var req createJobRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "decode request", err)
 		return
 	}
-
-	media, ok := s.lookupMedia(req.MediaID)
-	if !ok {
+	if _, err := trimia.CutStyleSettings(req.Options.CutStyle); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	if _, ok := s.store.lookupMedia(req.MediaID); !ok {
 		writeError(w, http.StatusNotFound, "media not found", nil)
 		return
 	}
 
-	id := newID("job")
 	now := time.Now().UTC()
-	job := &jobRecord{
-		ID:       id,
-		MediaID:  req.MediaID,
-		Status:   "queued",
-		Phase:    "waiting",
-		Progress: 0,
-		Options: trimia.AnalyzeOptions{
-			InputPath:         media.Path,
-			DeepgramAPIKey:    s.apiKey,
-			RemoveSilence:     req.Options.RemoveSilence,
-			RemoveFillerWords: req.Options.RemoveFillerWords,
-			Language:          req.Options.Language,
-			DetectLanguage:    req.Options.DetectLanguage,
-			PreRoll:           req.Options.PreRoll,
-			PostRoll:          req.Options.PostRoll,
-			MergeGap:          req.Options.MergeGap,
+	job := jobRecord{
+		ID:      newID("job"),
+		MediaID: req.MediaID,
+		Status:  statusQueued,
+		Phase:   phaseWaiting,
+		Options: jobOptions{
+			TranscriberProvider: s.transcriberProvider,
+			RemoveSilence:       req.Options.RemoveSilence,
+			RemoveFillerWords:   req.Options.RemoveFillerWords,
+			Language:            req.Options.Language,
+			DetectLanguage:      req.Options.DetectLanguage,
 		},
-		Version:   0,
+		CutStyle:  cmp.Or(req.Options.CutStyle, trimia.DefaultCutStyle),
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	s.store.addJob(job)
 
-	s.store.mu.Lock()
-	s.store.jobs[id] = job
-	_ = s.store.saveLocked()
-	s.store.mu.Unlock()
-
-	go s.runAnalysis(context.Background(), id)
+	go s.runAnalysis(context.Background(), job.ID)
 	writeJSON(w, http.StatusAccepted, job)
 }
 
-func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
-	jobID, action := splitJobPath(r.URL.Path)
-	if jobID == "" {
-		writeError(w, http.StatusNotFound, "job not found", nil)
-		return
-	}
-
-	switch action {
-	case "":
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w)
-			return
-		}
-		s.handleGetJob(w, jobID)
-	case "segments":
-		s.handleSegments(w, r, jobID)
-	case "render":
-		s.handleRender(w, r, jobID)
-	case "download":
-		s.handleDownload(w, r, jobID)
-	default:
-		writeError(w, http.StatusNotFound, "endpoint not found", nil)
-	}
+func (s *Server) handleListJobs(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, listJobsResponse{Jobs: s.store.listJobs()})
 }
 
-func (s *Server) handleGetJob(w http.ResponseWriter, jobID string) {
-	job, ok := s.lookupJob(jobID)
-	if !ok {
-		writeError(w, http.StatusNotFound, "job not found", nil)
-		return
-	}
+func (s *Server) handleGetJob(w http.ResponseWriter, _ *http.Request, job *jobRecord) {
 	writeJSON(w, http.StatusOK, job)
 }
 
 func (s *Server) runAnalysis(ctx context.Context, jobID string) {
-	s.updateJobProgress(jobID, "running", "probing_input", 0, "")
-	if err := s.waitForJobAudio(ctx, jobID); err != nil {
-		s.updateJobProgress(jobID, "failed", "failed", 100, err.Error())
-		return
+	s.store.trackJob(jobID, func(job *jobRecord) {
+		job.Status = statusRunning
+		job.Phase = phaseProbingInput
+	})
+
+	result, err := s.analyze(ctx, jobID)
+	s.store.updateJob(jobID, func(job *jobRecord) {
+		job.Progress = 100
+		if err != nil {
+			job.Status = statusFailed
+			job.Phase = phaseFailed
+			job.Error = err.Error()
+			return
+		}
+		job.Status = statusAwaitingConfirmation
+		job.Phase = phaseAnalysisComplete
+		job.Analysis = &analysisResponse{
+			InputDurationSeconds:           result.InputDurationSeconds,
+			EstimatedOutputDurationSeconds: result.EstimatedOutputDurationSeconds,
+			EstimatedRemovedSeconds:        result.EstimatedRemovedSeconds,
+			EstimatedRemovedPercent:        result.EstimatedRemovedPercent,
+			OriginalTranscript:             result.OriginalTranscript,
+			CleanTranscript:                result.CleanTranscript,
+			SegmentsURL:                    "/api/jobs/" + jobID + "/segments",
+		}
+		job.Segments = toSegmentResponses(result.Segments, string(result.TranscriberProvider))
+		job.Version = 1
+	})
+}
+
+func (s *Server) analyze(ctx context.Context, jobID string) (*trimia.AnalysisResult, error) {
+	job, ok := s.store.lookupJob(jobID)
+	if !ok {
+		return nil, notFound("job not found")
 	}
-	result, err := trimia.Analyze(ctx, s.jobAnalyzeOptions(jobID, func(phase string, percent float64) {
-		s.updateJobProgress(jobID, "running", apiPhase(phase), percent, "")
-	}))
+	media, err := s.waitForAudio(ctx, job.MediaID)
 	if err != nil {
-		s.updateJobProgress(jobID, "failed", "failed", 100, err.Error())
-		return
+		return nil, err
 	}
 
-	segments := make([]segmentResponse, 0, len(result.Segments))
-	for _, segment := range result.Segments {
-		segments = append(segments, segmentToResponse(segment, "deepgram"))
-	}
-
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
-	job := s.store.jobs[jobID]
-	job.Status = "awaiting_confirmation"
-	job.Phase = "analysis_complete"
-	job.Progress = 100
-	job.Analysis = &analysisResponse{
-		InputDurationSeconds:           result.InputDurationSeconds,
-		EstimatedOutputDurationSeconds: result.EstimatedOutputDurationSeconds,
-		EstimatedRemovedSeconds:        result.EstimatedRemovedSeconds,
-		EstimatedRemovedPercent:        result.EstimatedRemovedPercent,
-		OriginalTranscript:             result.OriginalTranscript,
-		CleanTranscript:                result.CleanTranscript,
-		SegmentsURL:                    "/api/jobs/" + jobID + "/segments",
-	}
-	job.Segments = segments
-	job.Version = 1
-	job.UpdatedAt = time.Now().UTC()
-	_ = s.store.saveLocked()
+	cuts := job.cuts()
+	return trimia.Analyze(ctx, trimia.AnalyzeOptions{
+		InputPath:           media.Path,
+		AudioPath:           media.AudioPath,
+		Transcriber:         s.transcriber,
+		TranscriberProvider: job.Options.TranscriberProvider,
+		RemoveSilence:       job.Options.RemoveSilence,
+		RemoveFillerWords:   job.Options.RemoveFillerWords,
+		Language:            job.Options.Language,
+		DetectLanguage:      job.Options.DetectLanguage,
+		Cuts:                &cuts,
+		Progress: func(phase string, percent float64) {
+			s.store.trackJob(jobID, func(job *jobRecord) {
+				job.Phase = apiPhase(phase)
+				job.Progress = percent
+			})
+		},
+	})
 }
 
-func (s *Server) jobAnalyzeOptions(jobID string, progress trimia.ProgressFunc) trimia.AnalyzeOptions {
-	s.store.mu.RLock()
-	defer s.store.mu.RUnlock()
-	job := s.store.jobs[jobID]
-	opts := job.Options
-	opts.DeepgramAPIKey = s.apiKey
-	if media := s.store.media[job.MediaID]; media != nil && media.AudioStatus == "audio_ready" {
-		opts.AudioPath = media.AudioPath
-	}
-	opts.Progress = progress
-	return opts
-}
-
-func (s *Server) waitForJobAudio(ctx context.Context, jobID string) error {
+// waitForAudio waits until the audio of an upload is extracted.
+func (s *Server) waitForAudio(ctx context.Context, mediaID string) (*mediaRecord, error) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
-		s.store.mu.RLock()
-		job := s.store.jobs[jobID]
-		media := s.store.media[job.MediaID]
-		status := ""
-		errorMessage := ""
-		if media != nil {
-			status = media.AudioStatus
-			errorMessage = media.AudioError
+		media, ok := s.store.lookupMedia(mediaID)
+		if !ok {
+			return nil, notFound("media not found")
 		}
-		s.store.mu.RUnlock()
-
-		switch status {
-		case "audio_ready":
-			return nil
-		case "audio_failed":
-			if errorMessage == "" {
-				errorMessage = "audio extraction failed"
-			}
-			return errors.New(errorMessage)
+		switch media.AudioStatus {
+		case audioReady:
+			return media, nil
+		case audioFailed:
+			return nil, errors.New(cmp.Or(media.AudioError, "audio extraction failed"))
 		}
 
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-ticker.C:
 		}
 	}

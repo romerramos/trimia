@@ -4,9 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"romerramos/trimia/internal/setup"
+	"romerramos/trimia/internal/transcription"
 
 	"github.com/zalando/go-keyring"
 	"golang.org/x/term"
@@ -14,6 +19,12 @@ import (
 
 const (
 	deepgramEnvVar      = "DEEPGRAM_API_KEY"
+	whisperCPPBinaryEnv = "TRIMIA_WHISPER_CPP_BINARY"
+	whisperCPPModelEnv  = "TRIMIA_WHISPER_CPP_MODEL"
+	whisperCPPPromptEnv = "TRIMIA_WHISPER_CPP_PROMPT"
+	crisperPythonEnv    = "TRIMIA_CRISPERWHISPER_PYTHON"
+	crisperModelEnv     = "TRIMIA_CRISPERWHISPER_MODEL"
+	crisperDeviceEnv    = "TRIMIA_CRISPERWHISPER_DEVICE"
 	deepgramKeyService  = "trimia"
 	deepgramKeyUsername = "deepgram-api-key"
 	configDirName       = ".trimia"
@@ -43,12 +54,76 @@ type credentialMetadata struct {
 }
 
 type storedConfig struct {
-	DeepgramAPIKey string `json:"deepgram_api_key"`
+	SelectedProvider     string `json:"selected_provider,omitempty"`
+	DeepgramAPIKey       string `json:"deepgram_api_key,omitempty"`
+	WhisperCPPBinary     string `json:"whisper_cpp_binary,omitempty"`
+	WhisperCPPModel      string `json:"whisper_cpp_model,omitempty"`
+	CrisperWhisperPython string `json:"crisperwhisper_python,omitempty"`
+	CrisperWhisperModel  string `json:"crisperwhisper_model,omitempty"`
+	CrisperWhisperDevice string `json:"crisperwhisper_device,omitempty"`
+}
+
+// localSettings are the paths and options for the local providers. Each one
+// comes from its environment variable, else from the config file written by
+// `trimia setup`.
+type localSettings struct {
+	WhisperCPPBinary     string
+	WhisperCPPModel      string
+	WhisperCPPPrompt     string
+	CrisperWhisperPython string
+	CrisperWhisperModel  string
+	CrisperWhisperDevice string
+}
+
+func loadLocalSettings() localSettings {
+	config, _, _ := loadFallbackConfig()
+	pick := func(env, configured string) string {
+		if value := strings.TrimSpace(os.Getenv(env)); value != "" {
+			return value
+		}
+		return strings.TrimSpace(configured)
+	}
+
+	settings := localSettings{
+		WhisperCPPBinary:     pick(whisperCPPBinaryEnv, config.WhisperCPPBinary),
+		WhisperCPPModel:      pick(whisperCPPModelEnv, config.WhisperCPPModel),
+		WhisperCPPPrompt:     os.Getenv(whisperCPPPromptEnv),
+		CrisperWhisperPython: pick(crisperPythonEnv, config.CrisperWhisperPython),
+		CrisperWhisperModel:  pick(crisperModelEnv, config.CrisperWhisperModel),
+		CrisperWhisperDevice: pick(crisperDeviceEnv, config.CrisperWhisperDevice),
+	}
+	if settings.WhisperCPPBinary == "" {
+		settings.WhisperCPPBinary, _ = setup.FindWhisperCLI()
+	}
+	return settings
+}
+
+// updateConfig loads the config file, applies change and saves it.
+func updateConfig(change func(*storedConfig)) (string, error) {
+	config, _, err := loadFallbackConfig()
+	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+		return "", err
+	}
+	change(&config)
+	return saveFallbackConfig(config)
+}
+
+type providerAvailability struct {
+	Provider  transcription.Provider
+	Available bool
+	Message   string
 }
 
 type saveCredentialResult struct {
 	Source       credentialSource
 	FallbackPath string
+}
+
+type removedCredentials struct {
+	Keyring            bool
+	KeyringUnavailable bool
+	Fallback           bool
+	FallbackPath       string
 }
 
 func resolveDeepgramAPIKey() (string, error) {
@@ -133,34 +208,29 @@ func fallbackConfigPath() (string, error) {
 	return filepath.Join(home, configDirName, configFileName), nil
 }
 
-func loadFallbackDeepgramAPIKey() (string, error) {
+func loadFallbackConfig() (storedConfig, string, error) {
 	path, err := fallbackConfigPath()
 	if err != nil {
-		return "", err
+		return storedConfig{}, "", err
 	}
 
 	bytes, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", keyring.ErrNotFound
+			return storedConfig{}, path, keyring.ErrNotFound
 		}
-		return "", err
+		return storedConfig{}, path, err
 	}
 
 	var config storedConfig
 	if err := json.Unmarshal(bytes, &config); err != nil {
-		return "", fmt.Errorf("read %s: %w", path, err)
+		return storedConfig{}, path, fmt.Errorf("read %s: %w", path, err)
 	}
 
-	key := strings.TrimSpace(config.DeepgramAPIKey)
-	if key == "" {
-		return "", keyring.ErrNotFound
-	}
-
-	return key, nil
+	return config, path, nil
 }
 
-func saveFallbackDeepgramAPIKey(key string) (string, error) {
+func saveFallbackConfig(config storedConfig) (string, error) {
 	path, err := fallbackConfigPath()
 	if err != nil {
 		return "", err
@@ -173,7 +243,7 @@ func saveFallbackDeepgramAPIKey(key string) (string, error) {
 		return "", err
 	}
 
-	bytes, err := json.MarshalIndent(storedConfig{DeepgramAPIKey: key}, "", "  ")
+	bytes, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return "", err
 	}
@@ -189,13 +259,87 @@ func saveFallbackDeepgramAPIKey(key string) (string, error) {
 	return path, nil
 }
 
+func loadSelectedProvider() (transcription.Provider, error) {
+	config, _, err := loadFallbackConfig()
+	if err != nil {
+		return "", err
+	}
+
+	provider := transcription.Provider(strings.TrimSpace(config.SelectedProvider))
+	if provider == "" {
+		return "", keyring.ErrNotFound
+	}
+	if !isSupportedProvider(provider) {
+		return "", fmt.Errorf("unsupported selected provider %q", provider)
+	}
+
+	return provider, nil
+}
+
+func saveSelectedProvider(provider transcription.Provider) (string, error) {
+	if !isSupportedProvider(provider) {
+		return "", fmt.Errorf("unsupported provider %q", provider)
+	}
+
+	return updateConfig(func(config *storedConfig) { config.SelectedProvider = string(provider) })
+}
+
+func isSupportedProvider(provider transcription.Provider) bool {
+	switch provider {
+	case transcription.ProviderWhisperCPP, transcription.ProviderCrisperWhisper, transcription.ProviderDeepgram:
+		return true
+	default:
+		return false
+	}
+}
+
+func loadFallbackDeepgramAPIKey() (string, error) {
+	config, _, err := loadFallbackConfig()
+	if err != nil {
+		return "", err
+	}
+
+	key := strings.TrimSpace(config.DeepgramAPIKey)
+	if key == "" {
+		return "", keyring.ErrNotFound
+	}
+
+	return key, nil
+}
+
+func saveFallbackDeepgramAPIKey(key string) (string, error) {
+	return updateConfig(func(config *storedConfig) { config.DeepgramAPIKey = key })
+}
+
 func deleteFallbackDeepgramAPIKey() (bool, string, error) {
 	path, err := fallbackConfigPath()
 	if err != nil {
 		return false, "", err
 	}
 
-	if err := os.Remove(path); err != nil {
+	config, _, err := loadFallbackConfig()
+	if err != nil {
+		if errors.Is(err, keyring.ErrNotFound) {
+			return false, path, nil
+		}
+		return false, path, err
+	}
+	if strings.TrimSpace(config.DeepgramAPIKey) == "" {
+		return false, path, nil
+	}
+	config.DeepgramAPIKey = ""
+
+	if config == (storedConfig{}) {
+		if err := os.Remove(path); err != nil {
+			if os.IsNotExist(err) {
+				return false, path, nil
+			}
+			return false, path, err
+		}
+		return true, path, nil
+	}
+
+	if _, err := saveFallbackConfig(config); err != nil {
 		if os.IsNotExist(err) {
 			return false, path, nil
 		}
@@ -203,6 +347,57 @@ func deleteFallbackDeepgramAPIKey() (bool, string, error) {
 	}
 
 	return true, path, nil
+}
+
+func inspectProviderAvailability() []providerAvailability {
+	return []providerAvailability{inspectWhisperCPPAvailability(), inspectCrisperWhisperAvailability(), inspectDeepgramAvailability()}
+}
+
+func inspectWhisperCPPAvailability() providerAvailability {
+	settings := loadLocalSettings()
+	unavailable := func(format string, args ...any) providerAvailability {
+		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: fmt.Sprintf(format, args...)}
+	}
+
+	if settings.WhisperCPPBinary == "" {
+		return unavailable("whisper.cpp is not installed; run `trimia setup`")
+	}
+	if !isExecutable(settings.WhisperCPPBinary) {
+		return unavailable("whisper.cpp executable not found: %s", settings.WhisperCPPBinary)
+	}
+	if settings.WhisperCPPModel == "" {
+		return unavailable("no whisper.cpp model downloaded; run `trimia setup`")
+	}
+	if !setup.IsDownloaded(settings.WhisperCPPModel) {
+		return unavailable("whisper.cpp model file not found: %s", settings.WhisperCPPModel)
+	}
+
+	return providerAvailability{Provider: transcription.ProviderWhisperCPP, Available: true, Message: "available"}
+}
+
+func inspectCrisperWhisperAvailability() providerAvailability {
+	settings := loadLocalSettings()
+	provider := transcription.ProviderCrisperWhisper
+	if settings.CrisperWhisperPython == "" {
+		return providerAvailability{Provider: provider, Message: "CrisperWhisper is not installed; run `trimia setup`"}
+	}
+	if !isExecutable(settings.CrisperWhisperPython) {
+		return providerAvailability{Provider: provider, Message: "CrisperWhisper Python not found: " + settings.CrisperWhisperPython}
+	}
+	return providerAvailability{Provider: provider, Available: true, Message: "available"}
+}
+
+func inspectDeepgramAvailability() providerAvailability {
+	if strings.TrimSpace(os.Getenv(deepgramEnvVar)) != "" {
+		return providerAvailability{Provider: transcription.ProviderDeepgram, Available: true, Message: fmt.Sprintf("available through %s", deepgramEnvVar)}
+	}
+	if _, err := loadDeepgramAPIKey(); err == nil {
+		return providerAvailability{Provider: transcription.ProviderDeepgram, Available: true, Message: "available through saved API key"}
+	} else if !errors.Is(err, keyring.ErrNotFound) {
+		return providerAvailability{Provider: transcription.ProviderDeepgram, Message: err.Error()}
+	}
+
+	return providerAvailability{Provider: transcription.ProviderDeepgram, Message: "Deepgram API key is not configured"}
 }
 
 func deleteKeyringDeepgramAPIKey() (bool, error) {
@@ -213,11 +408,25 @@ func deleteKeyringDeepgramAPIKey() (bool, error) {
 	if errors.Is(err, keyring.ErrNotFound) {
 		return false, nil
 	}
-	if isKeyringUnavailable(err) {
-		return false, err
-	}
-
 	return false, err
+}
+
+// removeDeepgramAPIKey removes the saved key wherever it is.
+func removeDeepgramAPIKey() (removedCredentials, error) {
+	var removed removedCredentials
+	var err error
+	removed.Keyring, err = deleteKeyringDeepgramAPIKey()
+	if err != nil {
+		if !isKeyringUnavailable(err) {
+			return removed, fmt.Errorf("delete OS secure store credential: %w", err)
+		}
+		removed.KeyringUnavailable = true
+	}
+	removed.Fallback, removed.FallbackPath, err = deleteFallbackDeepgramAPIKey()
+	if err != nil {
+		return removed, fmt.Errorf("delete fallback config file: %w", err)
+	}
+	return removed, nil
 }
 
 func inspectCredentialMetadata() credentialMetadata {
@@ -268,15 +477,24 @@ func inspectCredentialMetadata() credentialMetadata {
 	return metadata
 }
 
+// isKeyringUnavailable reports whether err means that there is no secure
+// store here, such as on a server without a desktop session, rather than that
+// the store refused the request.
 func isKeyringUnavailable(err error) bool {
 	if err == nil {
 		return false
+	}
+	// No D-Bus session: its socket can't be reached or dbus-launch is missing.
+	var netErr *net.OpError
+	if errors.As(err, &netErr) || errors.Is(err, exec.ErrNotFound) || errors.Is(err, keyring.ErrUnsupportedPlatform) {
+		return true
 	}
 
 	message := err.Error()
 	return strings.Contains(message, "org.freedesktop.secrets") ||
 		strings.Contains(message, "No such interface") ||
-		strings.Contains(message, "The name is not activatable")
+		strings.Contains(message, "The name is not activatable") ||
+		strings.Contains(message, "dbus-launch")
 }
 
 func keyringProviderName() string {

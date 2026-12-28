@@ -3,7 +3,9 @@ import {
 	contentWidth,
 	itemWidth,
 	itemsFromSegments,
-	playheadLeft
+	playheadLeft,
+	rangeStyle,
+	zoomedPixelsPerSecond
 } from './helpers';
 import type * as segments from '$lib/concepts/video/segments';
 
@@ -46,6 +48,17 @@ describe('timeline helpers', () => {
 		);
 	});
 
+	it('fills the whole track when a short video is stretched to the minimum width', () => {
+		const duration = 6;
+		const scale = zoomedPixelsPerSecond(duration);
+
+		expect(zoomedPixelsPerSecond(1200)).toBe(48);
+		expect(contentWidth(duration, 'playhead', scale)).toBe('960px');
+		expect(playheadLeft(duration, duration, 'playhead', scale)).toBe('960px');
+		expect(rangeStyle({ start: 3, end: 6 }, duration, 'playhead', scale)).toBe(
+			'left: 480px; width: 480px'
+		);
+	});
 });
 
 function segment(id: string, start: number, end: number): segments.Segment {
