@@ -85,27 +85,39 @@ cd core
 go mod download
 ```
 
-Trimia can transcribe with whisper.cpp or Deepgram. Choose the provider with:
+### Setup wizard
+
+Run the setup wizard after installing Trimia:
 
 ```sh
-trimia provider
+trimia setup
 ```
 
-The selected provider is stored in `~/.trimia/config.json`. If no provider is selected, Trimia first checks whether whisper.cpp is configured and available on this computer/server. If whisper.cpp is not available, Trimia falls back to Deepgram and prompts for a Deepgram API key when needed.
+The wizard first checks for ffmpeg, ffprobe and audiowaveform and offers to install any that are missing with your package manager (Homebrew, pacman/yay, apt, dnf, winget or Chocolatey). It then shows a menu where you can set up any of the transcription providers, in any order, and choose the default:
 
-To use whisper.cpp, build or install whisper.cpp, download a model, and point Trimia at both paths:
+- **whisper.cpp** (local, free). Trimia installs `whisper-cli` with Homebrew on macOS, or builds it from source (needs git, cmake and a C++ compiler), and downloads the model you pick.
+- **CrisperWhisper** (local, free). [CrisperWhisper](https://github.com/nyrahealth/CrisperWhisper) is a Whisper fine-tune that writes down every "um", "eh" and false start, with precise word timestamps. Trimia installs the official package with [uv](https://github.com/astral-sh/uv), which brings its own private copy of Python into `~/.trimia`, so you don't need Python installed. Choose the CPU version (about 1 GB) or, with an NVIDIA GPU on Linux or Windows, the much faster GPU version (about 4 GB). The models are licensed for non-commercial research use only.
+- **Deepgram** (cloud, paid). Saves your API key.
+
+Downloads of uv, whisper.cpp models and other files are verified against their SHA-256 checksums, and everything is stored in `~/.trimia`. The chosen paths and the default provider are saved in `~/.trimia/config.json`. If you run `trimia` before setting up a provider, it offers to open the wizard.
+
+You can switch the default provider later with `trimia provider`.
+
+Environment variables override the wizard's settings, which is useful for servers and CI:
 
 ```sh
-export TRIMIA_WHISPER_CPP_BINARY=/path/to/whisper.cpp/build/bin/whisper-cli
-export TRIMIA_WHISPER_CPP_MODEL=/path/to/whisper.cpp/models/ggml-small.bin
+TRIMIA_WHISPER_CPP_BINARY=/path/to/whisper-cli
+TRIMIA_WHISPER_CPP_MODEL=/path/to/ggml-small.bin
+TRIMIA_CRISPERWHISPER_PYTHON=/path/to/venv/bin/python   # with crisperwhisper installed
+TRIMIA_CRISPERWHISPER_MODEL=small                       # small, medium, turbo or large
+TRIMIA_CRISPERWHISPER_DEVICE=cpu                        # cpu or cuda
 ```
 
-When building from source, you can also create a `.env` file in `core`:
+When building from source, you can put these in a `.env` file in `core`.
 
-```sh
-TRIMIA_WHISPER_CPP_BINARY=/path/to/whisper.cpp/build/bin/whisper-cli
-TRIMIA_WHISPER_CPP_MODEL=/path/to/whisper.cpp/models/ggml-small.bin
-```
+Every provider detects the spoken language of each video. To skip detection, pass the language for that video, for example `trimia video.mp4 --language es`.
+
+Whisper models tend to leave hesitations like "um" or "eh" out of the transcript. To keep them, Trimia sends whisper.cpp a short prompt full of fillers that matches the language (English, Spanish, or a neutral mix when the language is detected). Override it with `TRIMIA_WHISPER_CPP_PROMPT`, or set it to `-` to send no prompt.
 
 To save a Deepgram API key directly:
 

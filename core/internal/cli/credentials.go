@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"romerramos/trimia/internal/setup"
 	"romerramos/trimia/internal/transcription"
 
 	"github.com/zalando/go-keyring"
@@ -19,6 +20,10 @@ const (
 	deepgramEnvVar      = "DEEPGRAM_API_KEY"
 	whisperCPPBinaryEnv = "TRIMIA_WHISPER_CPP_BINARY"
 	whisperCPPModelEnv  = "TRIMIA_WHISPER_CPP_MODEL"
+	whisperCPPPromptEnv = "TRIMIA_WHISPER_CPP_PROMPT"
+	crisperPythonEnv    = "TRIMIA_CRISPERWHISPER_PYTHON"
+	crisperModelEnv     = "TRIMIA_CRISPERWHISPER_MODEL"
+	crisperDeviceEnv    = "TRIMIA_CRISPERWHISPER_DEVICE"
 	deepgramKeyService  = "trimia"
 	deepgramKeyUsername = "deepgram-api-key"
 	configDirName       = ".trimia"
@@ -48,8 +53,58 @@ type credentialMetadata struct {
 }
 
 type storedConfig struct {
-	SelectedProvider string `json:"selected_provider,omitempty"`
-	DeepgramAPIKey   string `json:"deepgram_api_key,omitempty"`
+	SelectedProvider     string `json:"selected_provider,omitempty"`
+	DeepgramAPIKey       string `json:"deepgram_api_key,omitempty"`
+	WhisperCPPBinary     string `json:"whisper_cpp_binary,omitempty"`
+	WhisperCPPModel      string `json:"whisper_cpp_model,omitempty"`
+	CrisperWhisperPython string `json:"crisperwhisper_python,omitempty"`
+	CrisperWhisperModel  string `json:"crisperwhisper_model,omitempty"`
+	CrisperWhisperDevice string `json:"crisperwhisper_device,omitempty"`
+}
+
+// localSettings are the paths and options for the local providers. Each one
+// comes from its environment variable, else from the config file written by
+// `trimia setup`.
+type localSettings struct {
+	WhisperCPPBinary     string
+	WhisperCPPModel      string
+	WhisperCPPPrompt     string
+	CrisperWhisperPython string
+	CrisperWhisperModel  string
+	CrisperWhisperDevice string
+}
+
+func loadLocalSettings() localSettings {
+	config, _, _ := loadFallbackConfig()
+	pick := func(env, configured string) string {
+		if value := strings.TrimSpace(os.Getenv(env)); value != "" {
+			return value
+		}
+		return strings.TrimSpace(configured)
+	}
+
+	settings := localSettings{
+		WhisperCPPBinary:     pick(whisperCPPBinaryEnv, config.WhisperCPPBinary),
+		WhisperCPPModel:      pick(whisperCPPModelEnv, config.WhisperCPPModel),
+		WhisperCPPPrompt:     os.Getenv(whisperCPPPromptEnv),
+		CrisperWhisperPython: pick(crisperPythonEnv, config.CrisperWhisperPython),
+		CrisperWhisperModel:  pick(crisperModelEnv, config.CrisperWhisperModel),
+		CrisperWhisperDevice: pick(crisperDeviceEnv, config.CrisperWhisperDevice),
+	}
+	if settings.WhisperCPPBinary == "" {
+		settings.WhisperCPPBinary, _ = setup.FindWhisperCLI()
+	}
+	return settings
+}
+
+// updateConfig loads the config file, applies change and saves it.
+func updateConfig(change func(*storedConfig)) (string, error) {
+	config, _, err := loadFallbackConfig()
+	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+		return "", err
+	}
+	change(&config)
+	return saveFallbackConfig(config)
 }
 
 type providerAvailability struct {
@@ -218,17 +273,12 @@ func saveSelectedProvider(provider transcription.Provider) (string, error) {
 		return "", fmt.Errorf("unsupported provider %q", provider)
 	}
 
-	config, _, err := loadFallbackConfig()
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
-		return "", err
-	}
-	config.SelectedProvider = string(provider)
-	return saveFallbackConfig(config)
+	return updateConfig(func(config *storedConfig) { config.SelectedProvider = string(provider) })
 }
 
 func isSupportedProvider(provider transcription.Provider) bool {
 	switch provider {
-	case transcription.ProviderWhisperCPP, transcription.ProviderDeepgram:
+	case transcription.ProviderWhisperCPP, transcription.ProviderCrisperWhisper, transcription.ProviderDeepgram:
 		return true
 	default:
 		return false
@@ -250,13 +300,7 @@ func loadFallbackDeepgramAPIKey() (string, error) {
 }
 
 func saveFallbackDeepgramAPIKey(key string) (string, error) {
-	config, _, err := loadFallbackConfig()
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
-		return "", err
-	}
-	config.DeepgramAPIKey = key
-
-	return saveFallbackConfig(config)
+	return updateConfig(func(config *storedConfig) { config.DeepgramAPIKey = key })
 }
 
 func deleteFallbackDeepgramAPIKey() (bool, string, error) {
@@ -277,7 +321,7 @@ func deleteFallbackDeepgramAPIKey() (bool, string, error) {
 	}
 	config.DeepgramAPIKey = ""
 
-	if strings.TrimSpace(config.SelectedProvider) == "" {
+	if config == (storedConfig{}) {
 		if err := os.Remove(path); err != nil {
 			if os.IsNotExist(err) {
 				return false, path, nil
@@ -298,42 +342,58 @@ func deleteFallbackDeepgramAPIKey() (bool, string, error) {
 }
 
 func inspectProviderAvailability() []providerAvailability {
-	return []providerAvailability{inspectWhisperCPPAvailability(), inspectDeepgramAvailability()}
+	return []providerAvailability{inspectWhisperCPPAvailability(), inspectCrisperWhisperAvailability(), inspectDeepgramAvailability()}
 }
 
 func inspectWhisperCPPAvailability() providerAvailability {
-	binaryPath := strings.TrimSpace(os.Getenv(whisperCPPBinaryEnv))
+	settings := loadLocalSettings()
+	return inspectLocalProvider(transcription.ProviderWhisperCPP, "whisper.cpp", settings.WhisperCPPBinary, settings.WhisperCPPModel)
+}
+
+func inspectCrisperWhisperAvailability() providerAvailability {
+	settings := loadLocalSettings()
+	provider := transcription.ProviderCrisperWhisper
+	if settings.CrisperWhisperPython == "" {
+		return providerAvailability{Provider: provider, Message: "CrisperWhisper is not installed; run `trimia setup`"}
+	}
+	if !isExecutable(settings.CrisperWhisperPython) {
+		return providerAvailability{Provider: provider, Message: "CrisperWhisper Python not found: " + settings.CrisperWhisperPython}
+	}
+	return providerAvailability{Provider: provider, Available: true, Message: "available"}
+}
+
+func inspectLocalProvider(provider transcription.Provider, name, binaryPath, modelPath string) providerAvailability {
+	unavailable := func(format string, args ...any) providerAvailability {
+		return providerAvailability{Provider: provider, Message: fmt.Sprintf(format, args...)}
+	}
+
 	if binaryPath == "" {
-		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: fmt.Sprintf("%s is not set", whisperCPPBinaryEnv)}
+		return unavailable("%s is not installed; run `trimia setup`", name)
 	}
 	resolvedBinary, err := exec.LookPath(binaryPath)
 	if err != nil {
-		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: "whisper.cpp is not available on this computer/server: binary not found"}
+		return unavailable("%s executable not found: %s", name, binaryPath)
 	}
 	info, err := os.Stat(resolvedBinary)
 	if err != nil {
-		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: fmt.Sprintf("whisper.cpp binary: %v", err)}
+		return unavailable("%s executable: %v", name, err)
 	}
-	if info.IsDir() {
-		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: "whisper.cpp binary path is a directory"}
-	}
-	if info.Mode().Perm()&0o111 == 0 {
-		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: "whisper.cpp binary is not executable"}
+	if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
+		return unavailable("%s executable is not executable: %s", name, resolvedBinary)
 	}
 
-	modelPath := strings.TrimSpace(os.Getenv(whisperCPPModelEnv))
 	if modelPath == "" {
-		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: fmt.Sprintf("%s is not set", whisperCPPModelEnv)}
+		return unavailable("no %s model downloaded; run `trimia setup`", name)
 	}
 	modelInfo, err := os.Stat(modelPath)
 	if err != nil {
-		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: fmt.Sprintf("whisper.cpp model file: %v", err)}
+		return unavailable("%s model file: %v", name, err)
 	}
 	if modelInfo.IsDir() {
-		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: "whisper.cpp model path is a directory"}
+		return unavailable("%s model path is a directory", name)
 	}
 
-	return providerAvailability{Provider: transcription.ProviderWhisperCPP, Available: true, Message: "available"}
+	return providerAvailability{Provider: provider, Available: true, Message: "available"}
 }
 
 func inspectDeepgramAvailability() providerAvailability {

@@ -78,6 +78,7 @@ func newRootCommand() *cobra.Command {
 	cmd.AddCommand(newDisconnectCommand())
 	cmd.AddCommand(newConfigCommand())
 	cmd.AddCommand(newProviderCommand())
+	cmd.AddCommand(newSetupCommand())
 	cmd.AddCommand(newServeCommand())
 
 	return cmd
@@ -346,7 +347,11 @@ func runProviderSelector(cmd *cobra.Command) error {
 		}
 	}
 	if defaultChoice == 0 {
-		defaultChoice = 2
+		for i, option := range availability {
+			if option.Provider == transcription.ProviderDeepgram {
+				defaultChoice = i + 1
+			}
+		}
 	}
 
 	fmt.Fprintln(out)
@@ -392,6 +397,8 @@ func providerLabel(provider transcription.Provider) string {
 	switch provider {
 	case transcription.ProviderWhisperCPP:
 		return "whisper.cpp"
+	case transcription.ProviderCrisperWhisper:
+		return "CrisperWhisper"
 	case transcription.ProviderDeepgram:
 		return "Deepgram"
 	default:
