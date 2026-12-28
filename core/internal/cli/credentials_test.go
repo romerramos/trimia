@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -134,6 +135,11 @@ func TestIsKeyringUnavailable(t *testing.T) {
 	err := errors.New("The name org.freedesktop.secrets was not provided by any .service files")
 	if !isKeyringUnavailable(err) {
 		t.Fatal("expected org.freedesktop.secrets error to be treated as unavailable")
+	}
+
+	noSession := &net.OpError{Op: "dial", Net: "unix", Err: os.ErrNotExist}
+	if !isKeyringUnavailable(noSession) {
+		t.Fatal("expected a missing D-Bus session to be treated as unavailable")
 	}
 
 	if isKeyringUnavailable(keyring.ErrNotFound) {

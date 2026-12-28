@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,6 +117,13 @@ type providerAvailability struct {
 type saveCredentialResult struct {
 	Source       credentialSource
 	FallbackPath string
+}
+
+type removedCredentials struct {
+	Keyring            bool
+	KeyringUnavailable bool
+	Fallback           bool
+	FallbackPath       string
 }
 
 func resolveDeepgramAPIKey() (string, error) {
@@ -347,7 +355,24 @@ func inspectProviderAvailability() []providerAvailability {
 
 func inspectWhisperCPPAvailability() providerAvailability {
 	settings := loadLocalSettings()
-	return inspectLocalProvider(transcription.ProviderWhisperCPP, "whisper.cpp", settings.WhisperCPPBinary, settings.WhisperCPPModel)
+	unavailable := func(format string, args ...any) providerAvailability {
+		return providerAvailability{Provider: transcription.ProviderWhisperCPP, Message: fmt.Sprintf(format, args...)}
+	}
+
+	if settings.WhisperCPPBinary == "" {
+		return unavailable("whisper.cpp is not installed; run `trimia setup`")
+	}
+	if !isExecutable(settings.WhisperCPPBinary) {
+		return unavailable("whisper.cpp executable not found: %s", settings.WhisperCPPBinary)
+	}
+	if settings.WhisperCPPModel == "" {
+		return unavailable("no whisper.cpp model downloaded; run `trimia setup`")
+	}
+	if !setup.IsDownloaded(settings.WhisperCPPModel) {
+		return unavailable("whisper.cpp model file not found: %s", settings.WhisperCPPModel)
+	}
+
+	return providerAvailability{Provider: transcription.ProviderWhisperCPP, Available: true, Message: "available"}
 }
 
 func inspectCrisperWhisperAvailability() providerAvailability {
@@ -359,40 +384,6 @@ func inspectCrisperWhisperAvailability() providerAvailability {
 	if !isExecutable(settings.CrisperWhisperPython) {
 		return providerAvailability{Provider: provider, Message: "CrisperWhisper Python not found: " + settings.CrisperWhisperPython}
 	}
-	return providerAvailability{Provider: provider, Available: true, Message: "available"}
-}
-
-func inspectLocalProvider(provider transcription.Provider, name, binaryPath, modelPath string) providerAvailability {
-	unavailable := func(format string, args ...any) providerAvailability {
-		return providerAvailability{Provider: provider, Message: fmt.Sprintf(format, args...)}
-	}
-
-	if binaryPath == "" {
-		return unavailable("%s is not installed; run `trimia setup`", name)
-	}
-	resolvedBinary, err := exec.LookPath(binaryPath)
-	if err != nil {
-		return unavailable("%s executable not found: %s", name, binaryPath)
-	}
-	info, err := os.Stat(resolvedBinary)
-	if err != nil {
-		return unavailable("%s executable: %v", name, err)
-	}
-	if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
-		return unavailable("%s executable is not executable: %s", name, resolvedBinary)
-	}
-
-	if modelPath == "" {
-		return unavailable("no %s model downloaded; run `trimia setup`", name)
-	}
-	modelInfo, err := os.Stat(modelPath)
-	if err != nil {
-		return unavailable("%s model file: %v", name, err)
-	}
-	if modelInfo.IsDir() {
-		return unavailable("%s model path is a directory", name)
-	}
-
 	return providerAvailability{Provider: provider, Available: true, Message: "available"}
 }
 
@@ -417,11 +408,25 @@ func deleteKeyringDeepgramAPIKey() (bool, error) {
 	if errors.Is(err, keyring.ErrNotFound) {
 		return false, nil
 	}
-	if isKeyringUnavailable(err) {
-		return false, err
-	}
-
 	return false, err
+}
+
+// removeDeepgramAPIKey removes the saved key wherever it is.
+func removeDeepgramAPIKey() (removedCredentials, error) {
+	var removed removedCredentials
+	var err error
+	removed.Keyring, err = deleteKeyringDeepgramAPIKey()
+	if err != nil {
+		if !isKeyringUnavailable(err) {
+			return removed, fmt.Errorf("delete OS secure store credential: %w", err)
+		}
+		removed.KeyringUnavailable = true
+	}
+	removed.Fallback, removed.FallbackPath, err = deleteFallbackDeepgramAPIKey()
+	if err != nil {
+		return removed, fmt.Errorf("delete fallback config file: %w", err)
+	}
+	return removed, nil
 }
 
 func inspectCredentialMetadata() credentialMetadata {
@@ -472,15 +477,24 @@ func inspectCredentialMetadata() credentialMetadata {
 	return metadata
 }
 
+// isKeyringUnavailable reports whether err means that there is no secure
+// store here, such as on a server without a desktop session, rather than that
+// the store refused the request.
 func isKeyringUnavailable(err error) bool {
 	if err == nil {
 		return false
+	}
+	// No D-Bus session: its socket can't be reached or dbus-launch is missing.
+	var netErr *net.OpError
+	if errors.As(err, &netErr) || errors.Is(err, exec.ErrNotFound) || errors.Is(err, keyring.ErrUnsupportedPlatform) {
+		return true
 	}
 
 	message := err.Error()
 	return strings.Contains(message, "org.freedesktop.secrets") ||
 		strings.Contains(message, "No such interface") ||
-		strings.Contains(message, "The name is not activatable")
+		strings.Contains(message, "The name is not activatable") ||
+		strings.Contains(message, "dbus-launch")
 }
 
 func keyringProviderName() string {

@@ -118,9 +118,9 @@ func ExtractZip(archive, destDir string) error {
 		return err
 	}
 	for _, entry := range reader.File {
-		target := filepath.Join(root, entry.Name)
-		if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
-			return fmt.Errorf("zip entry %q escapes the destination", entry.Name)
+		target, err := entryPath(root, entry.Name)
+		if err != nil {
+			return err
 		}
 		if entry.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
@@ -162,9 +162,9 @@ func ExtractTarGz(archive, destDir string) error {
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(root, header.Name)
-		if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
-			return fmt.Errorf("tar entry %q escapes the destination", header.Name)
+		target, err := entryPath(root, header.Name)
+		if err != nil {
+			return err
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
@@ -172,28 +172,23 @@ func ExtractTarGz(archive, destDir string) error {
 				return err
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(header.Mode).Perm())
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, reader); err != nil {
-				out.Close()
-				return err
-			}
-			if err := out.Close(); err != nil {
+			if err := writeFile(target, reader, os.FileMode(header.Mode).Perm()); err != nil {
 				return err
 			}
 		}
 	}
 }
 
-func extractZipFile(entry *zip.File, target string) error {
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
+// entryPath is where an archive entry goes below root, which it must not leave.
+func entryPath(root, name string) (string, error) {
+	target := filepath.Join(root, name)
+	if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
+		return "", fmt.Errorf("archive entry %q escapes the destination", name)
 	}
+	return target, nil
+}
+
+func extractZipFile(entry *zip.File, target string) error {
 	source, err := entry.Open()
 	if err != nil {
 		return err
@@ -203,6 +198,14 @@ func extractZipFile(entry *zip.File, target string) error {
 	mode := entry.Mode().Perm()
 	if mode == 0 {
 		mode = 0o644
+	}
+	return writeFile(target, source, mode)
+}
+
+// writeFile writes source to target, creating its directory.
+func writeFile(target string, source io.Reader, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
 	}
 	file, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {

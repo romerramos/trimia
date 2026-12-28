@@ -100,13 +100,8 @@ func BuildWhisperCPP(ctx context.Context, cuda bool, out io.Writer) (string, err
 		append([]string{"cmake"}, configure...),
 		{"cmake", "--build", filepath.Join(source, "build"), "--config", "Release", "--target", "whisper-cli", "--parallel"},
 	}
-	for _, step := range steps {
-		fmt.Fprintf(out, "$ %s\n", CommandString(step))
-		cmd := exec.CommandContext(ctx, step[0], step[1:]...)
-		cmd.Stdout, cmd.Stderr = out, out
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("%s: %w", step[0], err)
-		}
+	if err := runSteps(ctx, steps, nil, out); err != nil {
+		return "", err
 	}
 
 	built, err := findFile(filepath.Join(source, "build"), whisperBinaryName())
@@ -114,10 +109,7 @@ func BuildWhisperCPP(ctx context.Context, cuda bool, out io.Writer) (string, err
 		return "", err
 	}
 	target := filepath.Join(root, "bin", whisperBinaryName())
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", err
-	}
-	if err := copyFile(built, target, 0o755); err != nil {
+	if err := installBinary(built, target); err != nil {
 		return "", err
 	}
 	os.RemoveAll(source)
@@ -172,19 +164,27 @@ func hasAny(names ...string) bool {
 	return false
 }
 
-func copyFile(source, target string, mode os.FileMode) error {
+// runSteps runs commands one after the other, printing each one and its output
+// to out. env is the environment, or nil for the current one.
+func runSteps(ctx context.Context, steps [][]string, env []string, out io.Writer) error {
+	for _, step := range steps {
+		fmt.Fprintf(out, "$ %s\n", CommandString(step))
+		cmd := exec.CommandContext(ctx, step[0], step[1:]...)
+		cmd.Env = env
+		cmd.Stdout, cmd.Stderr = out, out
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(step[0]), err)
+		}
+	}
+	return nil
+}
+
+// installBinary copies an executable to target, creating its directory.
+func installBinary(source, target string) error {
 	in, err := os.Open(source)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
+	return writeFile(target, in, 0o755)
 }

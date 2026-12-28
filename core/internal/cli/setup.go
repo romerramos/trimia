@@ -320,31 +320,14 @@ func (w *wizard) buildWhisperCPP() (string, error) {
 		}
 	}
 
-	logPath, err := setup.Dir("whispercpp", "build.log")
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		return "", err
-	}
-	logFile, err := os.Create(logPath)
-	if err != nil {
-		return "", err
-	}
-	defer logFile.Close()
-
 	var binary string
-	buildErr := spinner.New().
-		Title("Building whisper.cpp (log: " + logPath + ")").
-		Context(w.ctx).
-		ActionWithErr(func(ctx context.Context) error {
-			var err error
-			binary, err = setup.BuildWhisperCPP(ctx, cuda, logFile)
-			return err
-		}).
-		Run()
-	if buildErr != nil {
-		return "", fmt.Errorf("build whisper.cpp: %w (see %s)", buildErr, logPath)
+	err := w.runLogged("Building whisper.cpp", "whispercpp", "build.log", func(ctx context.Context, log io.Writer) error {
+		var err error
+		binary, err = setup.BuildWhisperCPP(ctx, cuda, log)
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("build whisper.cpp: %w", err)
 	}
 	fmt.Fprintf(w.out, "✓ Built whisper-cli: %s\n", binary)
 	return binary, nil
@@ -429,7 +412,7 @@ func (w *wizard) chooseCrisperVariant(settings localSettings) (string, string, e
 	}
 
 	var python string
-	err := w.runLogged("Installing CrisperWhisper ("+variant.Size+", this can take a few minutes)", "install.log", func(ctx context.Context, log io.Writer) error {
+	err := w.runLogged("Installing CrisperWhisper ("+variant.Size+", this can take a few minutes)", "crisperwhisper", "install.log", func(ctx context.Context, log io.Writer) error {
 		var err error
 		python, err = setup.InstallCrisperWhisper(ctx, variant, log)
 		return err
@@ -470,7 +453,7 @@ func (w *wizard) chooseCrisperModel(python, device, current string) (string, err
 		if model.ID != choice {
 			continue
 		}
-		err := w.runLogged("Downloading the "+model.ID+" model (~"+formatBytes(model.Size)+")", "model.log", func(ctx context.Context, log io.Writer) error {
+		err := w.runLogged("Downloading the "+model.ID+" model (~"+formatBytes(model.Size)+")", "crisperwhisper", "model.log", func(ctx context.Context, log io.Writer) error {
 			return setup.DownloadCrisperModel(ctx, python, device, model, log)
 		})
 		if err != nil {
@@ -482,9 +465,9 @@ func (w *wizard) chooseCrisperModel(python, device, current string) (string, err
 }
 
 // runLogged runs a long step behind a spinner, writing its output to a log
-// file in ~/.trimia/crisperwhisper that is named in errors.
-func (w *wizard) runLogged(title, logName string, action func(context.Context, io.Writer) error) error {
-	dir, err := setup.CrisperDataDir()
+// file in a directory of ~/.trimia that is named in the title and in errors.
+func (w *wizard) runLogged(title, dirName, logName string, action func(context.Context, io.Writer) error) error {
+	dir, err := setup.Dir(dirName)
 	if err != nil {
 		return err
 	}
@@ -499,7 +482,7 @@ func (w *wizard) runLogged(title, logName string, action func(context.Context, i
 	defer logFile.Close()
 
 	runErr := spinner.New().
-		Title(title).
+		Title(title + " (log: " + logPath + ")").
 		Context(w.ctx).
 		ActionWithErr(func(ctx context.Context) error { return action(ctx, logFile) }).
 		Run()
@@ -577,10 +560,7 @@ func (w *wizard) setupDeepgram() error {
 		case "keep":
 			return w.offerDefault(transcription.ProviderDeepgram)
 		case "remove":
-			if _, err := deleteKeyringDeepgramAPIKey(); err != nil && !isKeyringUnavailable(err) {
-				return err
-			}
-			if _, _, err := deleteFallbackDeepgramAPIKey(); err != nil {
+			if _, err := removeDeepgramAPIKey(); err != nil {
 				return err
 			}
 			fmt.Fprintln(w.out, "✓ Deepgram API key removed.")

@@ -27,7 +27,7 @@ func resolveTranscriber() (resolvedProvider, error) {
 	if err == nil {
 		return transcriberForProvider(provider)
 	}
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+	if !errors.Is(err, keyring.ErrNotFound) {
 		return resolvedProvider{}, err
 	}
 

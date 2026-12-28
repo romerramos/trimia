@@ -73,10 +73,7 @@ func EnsureUV(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return "", err
-	}
-	if err := copyFile(extracted, target, 0o755); err != nil {
+	if err := installBinary(extracted, target); err != nil {
 		return "", err
 	}
 	return target, nil

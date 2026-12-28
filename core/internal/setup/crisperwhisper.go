@@ -2,7 +2,6 @@ package setup
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -97,12 +96,11 @@ func InstallCrisperWhisper(ctx context.Context, variant CrisperVariant, out io.W
 	if err != nil {
 		return "", err
 	}
-	dataDir, err := CrisperDataDir()
+	venv, err := crisperVenv(variant)
 	if err != nil {
 		return "", err
 	}
-	venv := filepath.Join(dataDir, "venv-"+variant.Device)
-	cacheDir := filepath.Join(dataDir, "uv-cache")
+	cacheDir := filepath.Join(filepath.Dir(venv), "uv-cache")
 	defer os.RemoveAll(cacheDir)
 
 	pythonDir, err := Dir("python")
@@ -124,14 +122,8 @@ func InstallCrisperWhisper(ctx context.Context, variant CrisperVariant, out io.W
 		{uv, "venv", "--clear", "--python", crisperPythonVersion, venv},
 		install,
 	}
-	for _, step := range steps {
-		fmt.Fprintf(out, "$ %s\n", CommandString(step))
-		cmd := exec.CommandContext(ctx, step[0], step[1:]...)
-		cmd.Env = env
-		cmd.Stdout, cmd.Stderr = out, out
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("%s: %w", filepath.Base(step[0]), err)
-		}
+	if err := runSteps(ctx, steps, env, out); err != nil {
+		return "", err
 	}
 	// Marks the environment complete, so an interrupted install is redone.
 	if err := os.WriteFile(filepath.Join(venv, installedMarker), []byte(crisperVersion+"\n"), 0o644); err != nil {
@@ -142,11 +134,10 @@ func InstallCrisperWhisper(ctx context.Context, variant CrisperVariant, out io.W
 
 // CrisperPython returns the interpreter of an installed environment.
 func CrisperPython(variant CrisperVariant) (string, bool) {
-	dataDir, err := CrisperDataDir()
+	venv, err := crisperVenv(variant)
 	if err != nil {
 		return "", false
 	}
-	venv := filepath.Join(dataDir, "venv-"+variant.Device)
 	marker, err := os.ReadFile(filepath.Join(venv, installedMarker))
 	if err != nil || strings.TrimSpace(string(marker)) != crisperVersion {
 		return "", false
@@ -171,6 +162,10 @@ func DownloadCrisperModel(ctx context.Context, python, device string, model Mode
 	}
 	client := crisperwhisper.NewClient(crisperwhisper.Options{PythonPath: python, Model: model.ID, Device: device, DataDir: dataDir})
 	return client.Prefetch(ctx, out)
+}
+
+func crisperVenv(variant CrisperVariant) (string, error) {
+	return Dir("crisperwhisper", "venv-"+variant.Device)
 }
 
 func venvPython(venv string) string {
