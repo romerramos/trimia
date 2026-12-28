@@ -3,7 +3,6 @@
 	import { invalidateAll } from '$app/navigation';
 	import * as Card from '$lib/components/ui/card/index.js';
 	import * as studio from '$lib/components/studio';
-	import { formatTime } from '$lib/components/studio/helpers';
 	import { activeWordId, wordsFromSegments } from '$lib/components/studio/transcript-panel/helpers';
 	import type { TimelineItem } from '$lib/components/studio/timeline/types';
 	import { itemsFromSegments } from '$lib/components/studio/timeline/helpers';
@@ -12,7 +11,7 @@
 		playbackStart,
 		stopTime
 	} from '$lib/components/studio/video-preview/helpers';
-	import { isIndeterminate, isProcessing, isReady } from '$lib/concepts/core/service';
+	import { isIndeterminate, isProcessing, isReady, isRendering } from '$lib/concepts/core/service';
 	import * as videoSegments from '$lib/concepts/video/segments';
 	import * as transcription from '$lib/concepts/video/transcription';
 	import { tick } from 'svelte';
@@ -28,16 +27,25 @@
 	let localSegments = $state<videoSegments.Segment[]>([]);
 	let segmentVersion = $state(-1);
 	let loadedSegmentVersion = $state(-1);
-	let segmentSaveError = $state('');
+	let actionError = $state('');
 	let savingSegmentId = $state('');
 	let editedSegmentIds = $state<string[]>([]);
 	let transcribeElapsedSeconds = $state(0);
 	let saveSegmentsForm = $state<HTMLFormElement>();
 	let pendingBaseVersion = $state(0);
 	let pendingSegments = $state<videoSegments.Segment[]>([]);
+	let pendingCutStyle = $state('');
 	let previousSegments = $state<videoSegments.Segment[]>([]);
 	let previousVersion = $state(0);
 	let previousEditedSegmentIds = $state<string[]>([]);
+	let previousPieces = $state<videoSegments.PreviewRange[]>([]);
+	let previousCutStyle = $state('');
+	// Pieces are the parts of the input the render keeps, computed by the core
+	// from the segments and the cut style.
+	let pieces = $state<videoSegments.PreviewRange[]>([]);
+	let cutStyle = $state('');
+	let renderForm = $state<HTMLFormElement>();
+	let renderMaxHeight = $state(0);
 
 	const transcript = $derived(transcription.textForDisplay(data.job.analysis));
 	const duration = $derived(
@@ -45,11 +53,11 @@
 	);
 	const ready = $derived(isReady(data.job));
 	const processing = $derived(isProcessing(data.job));
+	const rendering = $derived(isRendering(data.job));
 	const indeterminate = $derived(isIndeterminate(data.job));
 	const timelineItems = $derived(itemsFromSegments(localSegments, duration, editedSegmentIds));
-	const acceptedCount = $derived(videoSegments.includedCount(localSegments));
-	const previewRanges = $derived(videoSegments.previewRanges(localSegments));
-	const trimmedDuration = $derived(videoSegments.previewDuration(previewRanges));
+	const previewRanges = $derived(pieces);
+	const trimmedDuration = $derived(videoSegments.previewDuration(pieces));
 	const removedDuration = $derived(Math.max(0, duration - trimmedDuration));
 	const transcriptWords = $derived(wordsFromSegments(localSegments));
 	const currentActiveWordId = $derived(activeWordId(transcriptWords, currentSourceTime));
@@ -58,13 +66,15 @@
 		const version = data.segments?.version ?? 0;
 		if (version !== loadedSegmentVersion) {
 			localSegments = data.segments?.segments ?? [];
+			pieces = data.segments?.pieces ?? [];
+			cutStyle = data.segments?.cutStyle ?? '';
 			segmentVersion = version;
 			loadedSegmentVersion = version;
 		}
 	});
 
 	$effect(() => {
-		if (!processing) {
+		if (!processing && !rendering) {
 			return;
 		}
 
@@ -122,13 +132,21 @@
 	const enhanceSaveSegments: SubmitFunction = () => {
 		return async ({ result }) => {
 			if (result.type === 'success') {
-				const data = result.data as { version?: number } | undefined;
-				segmentVersion = data?.version ?? segmentVersion;
+				const saved = result.data as
+					| { version: number; cutStyle: string; pieces: videoSegments.PreviewRange[] }
+					| undefined;
+				if (saved) {
+					segmentVersion = saved.version;
+					cutStyle = saved.cutStyle;
+					pieces = saved.pieces;
+				}
 			} else {
 				localSegments = previousSegments;
 				segmentVersion = previousVersion;
 				editedSegmentIds = previousEditedSegmentIds;
-				segmentSaveError =
+				pieces = previousPieces;
+				cutStyle = previousCutStyle;
+				actionError =
 					result.type === 'failure' && result.data && 'message' in result.data
 						? String(result.data.message)
 						: 'Could not save segment changes.';
@@ -141,17 +159,29 @@
 	const saveSegments = (
 		nextSegments: videoSegments.Segment[],
 		savingId = '',
-		markEditedId = savingId
+		markEditedId = savingId,
+		nextCutStyle = ''
 	) => {
+		if (rendering) {
+			actionError = 'Wait for the render to finish before editing.';
+			return;
+		}
+
 		previousSegments = localSegments;
 		previousVersion = segmentVersion;
 		previousEditedSegmentIds = editedSegmentIds;
-		segmentSaveError = '';
+		previousPieces = pieces;
+		previousCutStyle = cutStyle;
+		actionError = '';
 		savingSegmentId = savingId;
 		pausePreview();
 		pendingBaseVersion = segmentVersion;
 		pendingSegments = nextSegments;
+		pendingCutStyle = nextCutStyle;
 		localSegments = nextSegments;
+		if (nextCutStyle) {
+			cutStyle = nextCutStyle;
+		}
 		if (markEditedId && !editedSegmentIds.includes(markEditedId)) {
 			editedSegmentIds = [...editedSegmentIds, markEditedId];
 		}
@@ -170,6 +200,29 @@
 
 		const manualSegment = videoSegments.createManual({ start: item.start, end: item.end });
 		saveSegments(videoSegments.insert(localSegments, manualSegment), manualSegment.id);
+	};
+
+	const changeCutStyle = (name: string) => {
+		saveSegments(localSegments, '', '', name);
+	};
+
+	const enhanceRender: SubmitFunction = () => {
+		actionError = '';
+		return async ({ result }) => {
+			if (result.type === 'failure') {
+				actionError =
+					result.data && 'message' in result.data
+						? String(result.data.message)
+						: 'Could not start the render.';
+			}
+			await invalidateAll();
+		};
+	};
+
+	const startRender = (maxHeight: number) => {
+		pausePreview();
+		renderMaxHeight = maxHeight;
+		void tick().then(() => renderForm?.requestSubmit());
 	};
 
 	const togglePreview = () => {
@@ -266,6 +319,18 @@
 >
 	<input type="hidden" name="baseVersion" value={pendingBaseVersion} />
 	<input type="hidden" name="segments" value={JSON.stringify(pendingSegments)} />
+	<input type="hidden" name="cutStyle" value={pendingCutStyle} />
+</form>
+
+<form
+	bind:this={renderForm}
+	method="POST"
+	action="?/render"
+	use:enhance={enhanceRender}
+	class="hidden"
+>
+	<input type="hidden" name="segmentVersion" value={segmentVersion} />
+	<input type="hidden" name="maxHeight" value={renderMaxHeight} />
 </form>
 
 <main class="h-dvh overflow-hidden bg-background px-4 py-3 sm:px-6 lg:px-8">
@@ -295,9 +360,22 @@
 			</Card.Root>
 		{/if}
 
-		{#if segmentSaveError}
+		{#if ready && data.segments}
+			<studio.RenderPanel
+				cutStyles={data.segments.cutStyles}
+				{cutStyle}
+				render={data.job.render}
+				{rendering}
+				disabled={pieces.length === 0 || savingSegmentId !== '' || segmentVersion < 0}
+				downloadUrl={data.downloadUrl}
+				onCutStyleChange={changeCutStyle}
+				onRender={startRender}
+			/>
+		{/if}
+
+		{#if actionError}
 			<Card.Root class="shrink-0 border-destructive/40 bg-destructive/5">
-				<Card.Content class="py-3 text-sm text-destructive">{segmentSaveError}</Card.Content>
+				<Card.Content class="py-3 text-sm text-destructive">{actionError}</Card.Content>
 			</Card.Root>
 		{/if}
 
@@ -330,7 +408,6 @@
 			{duration}
 			{trimmedDuration}
 			{removedDuration}
-			{acceptedCount}
 			{currentSourceTime}
 			{playingPreview}
 			{savingSegmentId}

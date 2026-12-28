@@ -1,9 +1,10 @@
 import { env } from '$env/dynamic/private';
 import { parseJsonResponse } from '$lib/concepts/http';
 import type {
-	CreateJobResponse,
 	Job,
 	Media,
+	Render,
+	RenderInput,
 	SaveSegmentsInput,
 	SaveSegmentsResponse,
 	SegmentsResponse,
@@ -53,24 +54,22 @@ export async function saveSegments(
 	return parseJsonResponse<SaveSegmentsResponse>(response, 'save segments');
 }
 
-export async function createJob(
-	mediaId: string,
+export async function startRender(
+	jobId: string,
+	input: RenderInput,
 	fetcher: typeof fetch
-): Promise<CreateJobResponse> {
-	const response = await fetcher(new URL('/api/jobs', apiUrl), {
+): Promise<Render> {
+	const response = await fetcher(new URL(`/api/jobs/${jobId}/render`, apiUrl), {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({
-			mediaId,
-			options: {
-				removeSilence: true,
-				removeFillerWords: true,
-				detectLanguage: true
-			}
+			segmentVersion: input.segmentVersion,
+			output: { overwrite: true },
+			renderOptions: { maxHeight: input.maxHeight }
 		})
 	});
 
-	return parseJsonResponse<CreateJobResponse>(response, 'create job');
+	return parseJsonResponse<Render>(response, 'start render');
 }
 
 export async function fetchMedia(mediaId: string, fetcher: typeof fetch): Promise<Media> {
@@ -84,4 +83,8 @@ export function sourceUrl(mediaId: string): string {
 
 export function previewUrl(mediaId: string): string {
 	return new URL(`/api/media/${mediaId}/preview`, apiUrl).toString();
+}
+
+export function downloadUrl(jobId: string): string {
+	return new URL(`/api/jobs/${jobId}/download`, apiUrl).toString();
 }

@@ -41,9 +41,7 @@
 				{/if}
 			</div>
 			{#if indeterminate}
-				<p class="text-xs text-muted-foreground">
-					Transcribing audio… this may take a while.
-				</p>
+				<p class="text-xs text-muted-foreground">Transcribing audio… this may take a while.</p>
 			{/if}
 		</div>
 	</Card.Content>

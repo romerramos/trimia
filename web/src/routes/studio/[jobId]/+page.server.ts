@@ -19,7 +19,8 @@ export const load: PageServerLoad = async (event) => {
 		media,
 		segments,
 		waveform,
-		sourceUrl: core.previewUrl(job.mediaId)
+		sourceUrl: core.previewUrl(job.mediaId),
+		downloadUrl: core.downloadUrl(job.jobId)
 	};
 };
 
@@ -32,6 +33,7 @@ export const actions: Actions = {
 		const formData = await event.request.formData();
 		const baseVersion = Number(formData.get('baseVersion'));
 		const segmentsValue = formData.get('segments');
+		const cutStyle = formData.get('cutStyle');
 
 		if (!Number.isFinite(baseVersion) || typeof segmentsValue !== 'string') {
 			return fail(400, { message: 'Invalid segment save request.' });
@@ -41,14 +43,35 @@ export const actions: Actions = {
 			const segments = JSON.parse(segmentsValue) as videoSegments.Segment[];
 			const result = await core.saveSegments(
 				event.params.jobId,
-				{ baseVersion, segments },
+				{ baseVersion, segments, cutStyle: typeof cutStyle === 'string' ? cutStyle : undefined },
 				event.fetch
 			);
 
-			return { version: result.version };
+			return { version: result.version, cutStyle: result.cutStyle, pieces: result.pieces };
 		} catch (error) {
 			return fail(500, {
 				message: error instanceof Error ? error.message : 'Could not save segment changes.'
+			});
+		}
+	},
+	render: async (event) => {
+		if (!event.locals.user) {
+			return fail(401, { message: 'You must be logged in to render.' });
+		}
+
+		const formData = await event.request.formData();
+		const segmentVersion = Number(formData.get('segmentVersion'));
+		const maxHeight = Number(formData.get('maxHeight') ?? 0);
+		if (!Number.isFinite(segmentVersion) || !Number.isFinite(maxHeight)) {
+			return fail(400, { message: 'Invalid render request.' });
+		}
+
+		try {
+			await core.startRender(event.params.jobId, { segmentVersion, maxHeight }, event.fetch);
+			return { started: true };
+		} catch (error) {
+			return fail(500, {
+				message: error instanceof Error ? error.message : 'Could not start the render.'
 			});
 		}
 	}

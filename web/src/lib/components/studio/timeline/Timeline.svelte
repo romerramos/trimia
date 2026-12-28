@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type * as segments from '$lib/concepts/video/segments';
+	import * as segments from '$lib/concepts/video/segments';
 	import type * as core from '$lib/concepts/core';
 	import * as Card from '$lib/components/ui/card/index.js';
 	import { formatTime } from '../helpers';
@@ -7,7 +7,13 @@
 	import TimelineBar from './TimelineBar.svelte';
 	import TimelineWaveform from './TimelineWaveform.svelte';
 	import TimelineZoomControl from './TimelineZoomControl.svelte';
-	import { contentWidth, itemWidth, playheadLeft, resolveAcceptedDragTime } from './helpers';
+	import {
+		contentWidth,
+		itemWidth,
+		playheadLeft,
+		rangeStyle,
+		resolveAcceptedDragTime
+	} from './helpers';
 	import type { TimelineItem, TimelineZoom } from './types';
 
 	const pixelsPerSecond = 48;
@@ -20,7 +26,6 @@
 		duration,
 		trimmedDuration,
 		removedDuration,
-		acceptedCount,
 		currentSourceTime,
 		playingPreview,
 		savingSegmentId,
@@ -36,7 +41,6 @@
 		duration: number;
 		trimmedDuration: number;
 		removedDuration: number;
-		acceptedCount: number;
 		currentSourceTime: number;
 		playingPreview: boolean;
 		savingSegmentId: string;
@@ -55,6 +59,7 @@
 	let lastDragClientX = $state(0);
 
 	const timelineContentWidth = $derived(contentWidth(duration, zoom, pixelsPerSecond));
+	const removedRanges = $derived(segments.removedRanges(previewRanges, duration));
 	const playheadPosition = $derived(
 		playheadLeft(currentSourceTime, duration, zoom, pixelsPerSecond)
 	);
@@ -97,7 +102,10 @@
 			return;
 		}
 
-		const rawTime = Math.min(Math.max(dragSourceTime + deltaPixels / dragPixelsPerSecond, 0), duration);
+		const rawTime = Math.min(
+			Math.max(dragSourceTime + deltaPixels / dragPixelsPerSecond, 0),
+			duration
+		);
 		const resolvedTime = resolveAcceptedDragTime(
 			previewRanges,
 			rawTime,
@@ -185,6 +193,12 @@
 									{onAddGap}
 									{onToggleSegment}
 								/>
+							{/each}
+							{#each removedRanges as range (range.start)}
+								<div
+									class="pointer-events-none absolute inset-y-0 z-[2] bg-destructive/25"
+									style={rangeStyle(range, duration, zoom, pixelsPerSecond)}
+								></div>
 							{/each}
 						</div>
 					</div>

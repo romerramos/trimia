@@ -16,8 +16,8 @@ export type ManualInput = {
 	now?: number;
 };
 
+// A part of the input the render keeps, as computed by the Trimia core.
 export type PreviewRange = {
-	id: string;
 	start: number;
 	end: number;
 };
