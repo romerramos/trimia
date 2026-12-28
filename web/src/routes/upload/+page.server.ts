@@ -2,22 +2,33 @@ import { env } from '$env/dynamic/private';
 import { redirect } from '@sveltejs/kit';
 import { createHmac } from 'node:crypto';
 import * as core from '$lib/concepts/core';
+import { allocateJobsToUser, jobIdsForUser } from '$lib/server/jobs';
 import type { PageServerLoad } from './$types';
 
 const tokenSecret = env.TRIMIA_UPLOAD_TOKEN_SECRET ?? env.BETTER_AUTH_SECRET;
 
-export const load: PageServerLoad = (event) => {
+export const load: PageServerLoad = async (event) => {
 	if (!event.locals.user) {
 		return redirect(302, '/login');
 	}
 
+	const allJobs = await core.fetchJobs(event.fetch);
+	// Jobs created before ownership was tracked go to this account, if one is set.
+	if (env.TRIMIA_UNOWNED_JOBS_EMAIL && event.locals.user.email === env.TRIMIA_UNOWNED_JOBS_EMAIL) {
+		await allocateJobsToUser(
+			event.locals.user.email,
+			allJobs.jobs.map((job) => ({ jobId: job.jobId, mediaId: job.mediaId }))
+		);
+	}
+	const ownedJobIds = new Set(await jobIdsForUser(event.locals.user.id));
+
 	return {
 		user: event.locals.user,
+		jobs: allJobs.jobs.filter((job) => ownedJobIds.has(job.jobId)),
 		upload: {
 			url: new URL('/api/media', core.apiUrl).toString(),
 			token: createUploadJwt(event.locals.user.id)
-		},
-		jobsUrl: new URL('/api/jobs', core.apiUrl).toString()
+		}
 	};
 };
 

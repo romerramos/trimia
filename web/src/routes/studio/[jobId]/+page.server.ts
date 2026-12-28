@@ -1,11 +1,15 @@
 import { fail, redirect } from '@sveltejs/kit';
 import * as core from '$lib/concepts/core';
+import { userOwnsJob } from '$lib/server/jobs';
 import type * as videoSegments from '$lib/concepts/video/segments';
 import type { Actions, PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async (event) => {
 	if (!event.locals.user) {
 		return redirect(302, '/login');
+	}
+	if (!(await userOwnsJob(event.locals.user.id, event.params.jobId))) {
+		return redirect(302, '/upload');
 	}
 
 	const job = await core.fetchJob(event.params.jobId, event.fetch);
@@ -28,6 +32,9 @@ export const actions: Actions = {
 	saveSegments: async (event) => {
 		if (!event.locals.user) {
 			return fail(401, { message: 'You must be logged in to save segments.' });
+		}
+		if (!(await userOwnsJob(event.locals.user.id, event.params.jobId))) {
+			return fail(403, { message: 'You do not have access to this job.' });
 		}
 
 		const formData = await event.request.formData();
@@ -57,6 +64,9 @@ export const actions: Actions = {
 	render: async (event) => {
 		if (!event.locals.user) {
 			return fail(401, { message: 'You must be logged in to render.' });
+		}
+		if (!(await userOwnsJob(event.locals.user.id, event.params.jobId))) {
+			return fail(403, { message: 'You do not have access to this job.' });
 		}
 
 		const formData = await event.request.formData();

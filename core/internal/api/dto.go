@@ -16,6 +16,36 @@ type createJobOptions struct {
 	CutStyle string `json:"cutStyle"`
 }
 
+type listJobsResponse struct {
+	Jobs []jobSummaryResponse `json:"jobs"`
+}
+
+type jobSummaryResponse struct {
+	JobID     string            `json:"jobId"`
+	MediaID   string            `json:"mediaId"`
+	Filename  string            `json:"filename,omitempty"`
+	Status    string            `json:"status"`
+	Phase     string            `json:"phase"`
+	Progress  float64           `json:"progress"`
+	Analysis  *analysisResponse `json:"analysis,omitempty"`
+	Error     string            `json:"error,omitempty"`
+	CreatedAt string            `json:"createdAt"`
+	UpdatedAt string            `json:"updatedAt"`
+	Media     *mediaSummary     `json:"media,omitempty"`
+}
+
+type mediaSummary struct {
+	MediaID         string  `json:"mediaId"`
+	Filename        string  `json:"filename"`
+	ContentType     string  `json:"contentType"`
+	SizeBytes       int64   `json:"sizeBytes"`
+	DurationSeconds float64 `json:"durationSeconds"`
+	Status          string  `json:"status"`
+	PreviewStatus   string  `json:"previewStatus"`
+	WaveformStatus  string  `json:"waveformStatus"`
+	CreatedAt       string  `json:"createdAt"`
+}
+
 type analysisResponse struct {
 	InputDurationSeconds           float64 `json:"inputDurationSeconds"`
 	EstimatedOutputDurationSeconds float64 `json:"estimatedOutputDurationSeconds"`

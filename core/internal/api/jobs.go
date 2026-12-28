@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sort"
 	"time"
 
 	"romerramos/trimia/internal/trimia"
 )
 
 func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.handleListJobs(w)
+		return
+	}
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w)
 		return
@@ -65,6 +70,46 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 
 	go s.runAnalysis(context.Background(), id)
 	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter) {
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+
+	jobs := make([]jobSummaryResponse, 0, len(s.store.jobs))
+	for _, job := range s.store.jobs {
+		summary := jobSummaryResponse{
+			JobID:     job.ID,
+			MediaID:   job.MediaID,
+			Status:    job.Status,
+			Phase:     job.Phase,
+			Progress:  job.Progress,
+			Analysis:  job.Analysis,
+			Error:     job.Error,
+			CreatedAt: job.CreatedAt.Format(time.RFC3339Nano),
+			UpdatedAt: job.UpdatedAt.Format(time.RFC3339Nano),
+		}
+		if media := s.store.media[job.MediaID]; media != nil {
+			summary.Filename = media.Filename
+			summary.Media = &mediaSummary{
+				MediaID:         media.ID,
+				Filename:        media.Filename,
+				ContentType:     media.ContentType,
+				SizeBytes:       media.SizeBytes,
+				DurationSeconds: media.DurationSeconds,
+				Status:          media.Status,
+				PreviewStatus:   media.PreviewStatus,
+				WaveformStatus:  media.WaveformStatus,
+				CreatedAt:       media.CreatedAt.Format(time.RFC3339Nano),
+			}
+		}
+		jobs = append(jobs, summary)
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		return jobs[i].UpdatedAt > jobs[j].UpdatedAt
+	})
+
+	writeJSON(w, http.StatusOK, listJobsResponse{Jobs: jobs})
 }
 
 func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {

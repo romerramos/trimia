@@ -58,6 +58,26 @@ export type CutStyle = {
 	description: string;
 };
 
+export type JobSummary = Pick<
+	Job,
+	| 'jobId'
+	| 'mediaId'
+	| 'status'
+	| 'phase'
+	| 'progress'
+	| 'analysis'
+	| 'error'
+	| 'createdAt'
+	| 'updatedAt'
+> & {
+	filename?: string;
+	media?: Media;
+};
+
+export type JobsResponse = {
+	jobs: JobSummary[];
+};
+
 export type SegmentsResponse = {
 	jobId: string;
 	version: number;
@@ -90,3 +110,5 @@ export type RenderInput = {
 	segmentVersion: number;
 	maxHeight: number;
 };
+
+export type CreateJobResponse = Job;

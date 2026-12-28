@@ -85,6 +85,65 @@ func TestCreateJobRejectsUnknownMedia(t *testing.T) {
 	}
 }
 
+func TestListJobsIncludesMediaSummary(t *testing.T) {
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	server.store.mu.Lock()
+	server.store.media["med_test"] = &mediaRecord{
+		ID:              "med_test",
+		Filename:        "source.mp4",
+		ContentType:     "video/mp4",
+		DurationSeconds: 12,
+		Status:          "ready",
+		PreviewStatus:   "skipped",
+		WaveformStatus:  "waveform_ready",
+		CreatedAt:       now,
+	}
+	server.store.jobs["job_old"] = &jobRecord{
+		ID:        "job_old",
+		MediaID:   "med_test",
+		Status:    "awaiting_confirmation",
+		Phase:     "analysis_complete",
+		Progress:  100,
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now.Add(-time.Hour),
+	}
+	server.store.jobs["job_new"] = &jobRecord{
+		ID:        "job_new",
+		MediaID:   "med_test",
+		Status:    "running",
+		Phase:     "transcribing",
+		Progress:  50,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	server.store.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/jobs", nil)
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	var resp listJobsResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Jobs) != 2 {
+		t.Fatalf("jobs length = %d, want 2", len(resp.Jobs))
+	}
+	if resp.Jobs[0].JobID != "job_new" {
+		t.Fatalf("first job = %q, want job_new", resp.Jobs[0].JobID)
+	}
+	if resp.Jobs[0].Media == nil || resp.Jobs[0].Media.Filename != "source.mp4" {
+		t.Fatalf("media summary = %#v", resp.Jobs[0].Media)
+	}
+}
+
 func TestSplitJobPath(t *testing.T) {
 	jobID, action := splitJobPath("/api/jobs/job_123/segments")
 	if jobID != "job_123" || action != "segments" {

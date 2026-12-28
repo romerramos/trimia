@@ -1,7 +1,9 @@
 import { env } from '$env/dynamic/private';
 import { parseJsonResponse } from '$lib/concepts/http';
 import type {
+	CreateJobResponse,
 	Job,
+	JobsResponse,
 	Media,
 	Render,
 	RenderInput,
@@ -16,6 +18,11 @@ export const apiUrl = env.TRIMIA_API_URL ?? 'http://127.0.0.1:3333';
 export async function fetchJob(jobId: string, fetcher: typeof fetch): Promise<Job> {
 	const response = await fetcher(new URL(`/api/jobs/${jobId}`, apiUrl));
 	return parseJsonResponse<Job>(response, 'load job');
+}
+
+export async function fetchJobs(fetcher: typeof fetch): Promise<JobsResponse> {
+	const response = await fetcher(new URL('/api/jobs', apiUrl));
+	return parseJsonResponse<JobsResponse>(response, 'load jobs');
 }
 
 export async function fetchSegments(
@@ -87,4 +94,24 @@ export function previewUrl(mediaId: string): string {
 
 export function downloadUrl(jobId: string): string {
 	return new URL(`/api/jobs/${jobId}/download`, apiUrl).toString();
+}
+
+export async function createJob(
+	mediaId: string,
+	fetcher: typeof fetch
+): Promise<CreateJobResponse> {
+	const response = await fetcher(new URL('/api/jobs', apiUrl), {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			mediaId,
+			options: {
+				removeSilence: true,
+				removeFillerWords: true,
+				detectLanguage: true
+			}
+		})
+	});
+
+	return parseJsonResponse<CreateJobResponse>(response, 'create job');
 }
