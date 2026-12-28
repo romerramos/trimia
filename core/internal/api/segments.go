@@ -2,130 +2,89 @@ package api
 
 import (
 	"net/http"
+
 	"romerramos/trimia/internal/trimia"
-	"sort"
-	"time"
+	"romerramos/trimia/pkg/ffmpeg"
 )
 
-func (s *Server) handleSegments(w http.ResponseWriter, r *http.Request, jobID string) {
-	switch r.Method {
-	case http.MethodGet:
-		job, ok := s.lookupJob(jobID)
-		if !ok {
-			writeError(w, http.StatusNotFound, "job not found", nil)
-			return
-		}
-		if job.Status != "awaiting_confirmation" && job.Status != "completed" && job.Status != "rendering" {
-			writeError(w, http.StatusConflict, "segments are not ready", nil)
-			return
-		}
-		segments := normalizeSegmentResponses(job.Segments)
-		writeJSON(w, http.StatusOK, segmentsResponse{
-			JobID:       job.ID,
-			Version:     job.Version,
-			Segments:    segments,
-			FillerWords: fillerWords(segments),
-			CutStyle:    job.cutStyleName(),
-			CutStyles:   trimia.CutStyles,
-			Pieces:      jobPieces(segments, job.cuts()),
-		})
-	case http.MethodPut:
-		var req updateSegmentsRequest
-		if err := decodeJSON(r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "decode request", err)
-			return
-		}
-		s.updateSegments(w, jobID, req)
-	default:
-		methodNotAllowed(w)
+func (s *Server) handleGetSegments(w http.ResponseWriter, _ *http.Request, job *jobRecord) {
+	if !job.editable() && job.Status != statusRendering {
+		writeError(w, http.StatusConflict, "segments are not ready", nil)
+		return
 	}
+	segments := normalizeSegments(job.Segments)
+	writeJSON(w, http.StatusOK, segmentsResponse{
+		JobID:       job.ID,
+		Version:     job.Version,
+		Segments:    segments,
+		FillerWords: fillerWords(segments),
+		CutStyle:    job.cutStyleName(),
+		CutStyles:   trimia.CutStyles,
+		Pieces:      toPieceResponses(jobPieces(segments, job.cuts())),
+	})
 }
 
-func (s *Server) updateSegments(w http.ResponseWriter, jobID string, req updateSegmentsRequest) {
+func (s *Server) handleUpdateSegments(w http.ResponseWriter, r *http.Request) {
+	var req updateSegmentsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "decode request", err)
+		return
+	}
+	resp, err := s.updateSegments(r.PathValue("jobID"), req)
+	if err != nil {
+		writeRequestError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) updateSegments(jobID string, req updateSegmentsRequest) (*updateSegmentsResponse, error) {
+	segments := normalizeSegments(req.Segments)
+	if len(segments) == 0 {
+		return nil, badRequest("segments are required")
+	}
+	if _, err := trimia.CutStyleSettings(req.CutStyle); err != nil {
+		return nil, badRequest(err.Error())
+	}
+
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 
 	job, ok := s.store.jobs[jobID]
 	if !ok {
-		writeError(w, http.StatusNotFound, "job not found", nil)
-		return
+		return nil, notFound("job not found")
 	}
-	// A rendered job can still be edited and rendered again.
-	if job.Status != "awaiting_confirmation" && job.Status != "completed" {
-		writeError(w, http.StatusConflict, "job is not awaiting confirmation", nil)
-		return
+	if !job.editable() {
+		return nil, conflict("job is not awaiting confirmation")
 	}
 	if req.BaseVersion != job.Version {
-		writeError(w, http.StatusConflict, "segment version conflict", nil)
-		return
-	}
-	if len(req.Segments) == 0 {
-		writeError(w, http.StatusBadRequest, "segments are required", nil)
-		return
-	}
-	if req.CutStyle != "" {
-		cuts, err := trimia.CutStyleSettings(req.CutStyle)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error(), nil)
-			return
-		}
-		job.CutStyle = req.CutStyle
-		job.Options.Cuts = &cuts
+		return nil, conflict("segment version conflict")
 	}
 
-	segments := normalizeSegmentResponses(req.Segments)
+	if req.CutStyle != "" {
+		job.CutStyle = req.CutStyle
+	}
 	job.Segments = segments
 	job.Version++
-	job.Status = "awaiting_confirmation"
-	job.UpdatedAt = time.Now().UTC()
-	_ = s.store.saveLocked()
+	job.Status = statusAwaitingConfirmation
 
+	// The estimates follow the edit. The analysis is replaced, not changed,
+	// because copies of the job share it.
 	pieces := jobPieces(segments, job.cuts())
-	inputDuration := job.Analysis.InputDurationSeconds
-	estimatedOutput := piecesDuration(pieces)
-	estimatedRemoved := inputDuration - estimatedOutput
-	estimatedRemovedPercent := 0.0
-	if inputDuration > 0 {
-		estimatedRemovedPercent = estimatedRemoved / inputDuration * 100
-	}
+	analysis := *job.Analysis
+	analysis.EstimatedOutputDurationSeconds = ffmpeg.TotalDuration(pieces)
+	analysis.EstimatedRemovedSeconds, analysis.EstimatedRemovedPercent = trimia.Removed(analysis.InputDurationSeconds, analysis.EstimatedOutputDurationSeconds)
+	job.Analysis = &analysis
+	s.store.touchLocked(job)
 
-	resp := updateSegmentsResponse{JobID: job.ID, Version: job.Version, Status: job.Status, CutStyle: job.cutStyleName(), Pieces: pieces}
+	resp := &updateSegmentsResponse{JobID: job.ID, Version: job.Version, Status: job.Status, CutStyle: job.cutStyleName(), Pieces: toPieceResponses(pieces)}
 	resp.Summary.IncludedSegments = countIncluded(segments)
-	resp.Summary.EstimatedOutputDurationSeconds = estimatedOutput
-	resp.Summary.EstimatedRemovedSeconds = estimatedRemoved
-	resp.Summary.EstimatedRemovedPercent = estimatedRemovedPercent
-	writeJSON(w, http.StatusOK, resp)
+	resp.Summary.EstimatedOutputDurationSeconds = analysis.EstimatedOutputDurationSeconds
+	resp.Summary.EstimatedRemovedSeconds = analysis.EstimatedRemovedSeconds
+	resp.Summary.EstimatedRemovedPercent = analysis.EstimatedRemovedPercent
+	return resp, nil
 }
 
-func normalizeSegmentResponses(segments []segmentResponse) []segmentResponse {
-	if len(segments) < 2 {
-		return segments
-	}
-
-	normalized := append([]segmentResponse(nil), segments...)
-	sort.SliceStable(normalized, func(i, j int) bool {
-		return normalized[i].Start < normalized[j].Start
-	})
-
-	write := 0
-	for _, segment := range normalized {
-		if segment.End <= segment.Start {
-			continue
-		}
-
-		if write > 0 {
-			previous := &normalized[write-1]
-			if segment.Start < previous.End {
-				previous.End = segment.Start
-			}
-			if previous.End <= previous.Start {
-				write--
-			}
-		}
-
-		normalized[write] = segment
-		write++
-	}
-
-	return normalized[:write]
+func normalizeSegments(segments []segmentResponse) []segmentResponse {
+	return trimia.NormalizeSegments(segments, func(s *segmentResponse) (*float64, *float64) { return &s.Start, &s.End })
 }

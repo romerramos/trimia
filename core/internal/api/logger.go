@@ -72,7 +72,7 @@ func (l *logger) UploadRejected(reason string) {
 	l.std.Printf("%s [WARN] Upload rejected: %s", timestamp(), reason)
 }
 
-func (l *logger) UploadSaved(record *mediaRecord) {
+func (l *logger) UploadSaved(record mediaRecord) {
 	if l.format == LogFormatJSON {
 		l.json("upload_saved", map[string]any{
 			"media_id":   record.ID,
@@ -87,12 +87,21 @@ func (l *logger) UploadSaved(record *mediaRecord) {
 	l.std.Printf("   {media_id:%q filename:%q size_bytes:%d path:%q}", record.ID, record.Filename, record.SizeBytes, record.Path)
 }
 
+func (l *logger) Error(action string, err error) {
+	if l.format == LogFormatJSON {
+		l.json("error", map[string]any{"action": action, "error": err.Error()})
+		return
+	}
+
+	l.std.Printf("%s [ERROR] %s: %v", timestamp(), action, err)
+}
+
 func (l *logger) json(event string, fields map[string]any) {
-	fields["ts"] = time.Now().Format("2006/01/02 15:04:05")
+	fields["ts"] = timestamp()
 	fields["event"] = event
 	data, err := json.Marshal(fields)
 	if err != nil {
-		l.std.Printf(`{"ts":%q,"event":"log_error","error":%q}`, time.Now().Format("2006/01/02 15:04:05"), err.Error())
+		l.std.Printf(`{"ts":%q,"event":"log_error","error":%q}`, timestamp(), err.Error())
 		return
 	}
 	_, _ = fmt.Fprintln(l.out, string(data))

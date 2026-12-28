@@ -2,120 +2,121 @@ package api
 
 import (
 	"context"
-	"errors"
 	"mime"
 	"net/http"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"romerramos/trimia/internal/trimia"
 )
 
-func (s *Server) handleRender(w http.ResponseWriter, r *http.Request, jobID string) {
-	switch r.Method {
-	case http.MethodPost:
-		var req renderRequest
-		if err := decodeJSON(r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, "decode request", err)
-			return
-		}
-		render, err := s.createRender(jobID, req)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error(), nil)
-			return
-		}
-		go s.runRender(context.Background(), jobID, req)
-		writeJSON(w, http.StatusAccepted, render)
-	case http.MethodGet:
-		job, ok := s.lookupJob(jobID)
-		if !ok {
-			writeError(w, http.StatusNotFound, "job not found", nil)
-			return
-		}
-		if job.Render == nil {
-			writeError(w, http.StatusNotFound, "render not found", nil)
-			return
-		}
-		writeJSON(w, http.StatusOK, job.Render)
-	default:
-		methodNotAllowed(w)
-	}
-}
-
-func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, jobID string) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w)
+func (s *Server) handleGetRender(w http.ResponseWriter, _ *http.Request, job *jobRecord) {
+	if job.Render == nil {
+		writeError(w, http.StatusNotFound, "render not found", nil)
 		return
 	}
-	job, ok := s.lookupJob(jobID)
-	if !ok || job.Render == nil || job.Render.Result == nil {
+	writeJSON(w, http.StatusOK, job.Render)
+}
+
+func (s *Server) handleCreateRender(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("jobID")
+	var req renderRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "decode request", err)
+		return
+	}
+	render, err := s.createRender(jobID, req)
+	if err != nil {
+		writeRequestError(w, err)
+		return
+	}
+	go s.runRender(context.Background(), jobID, req)
+	writeJSON(w, http.StatusAccepted, render)
+}
+
+func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, job *jobRecord) {
+	if job.Render == nil || job.Render.Result == nil {
 		writeError(w, http.StatusNotFound, "render output not found", nil)
 		return
 	}
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": job.Render.Result.Filename}))
-	http.ServeFile(w, r, job.Render.Result.path)
+	filename := job.Render.Result.Filename
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+	http.ServeFile(w, r, s.store.outputPath(job.ID, filename))
 }
 
-func (s *Server) createRender(jobID string, req renderRequest) (*renderRecord, error) {
+// createRender queues a render and returns a copy of its record.
+func (s *Server) createRender(jobID string, req renderRequest) (renderRecord, error) {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 
 	job, ok := s.store.jobs[jobID]
 	if !ok {
-		return nil, errors.New("job not found")
+		return renderRecord{}, notFound("job not found")
 	}
-	if job.Status != "awaiting_confirmation" && job.Status != "completed" {
-		return nil, errors.New("job is not awaiting confirmation")
+	if !job.editable() {
+		return renderRecord{}, conflict("job is not awaiting confirmation")
 	}
 	if req.SegmentVersion != job.Version {
-		return nil, errors.New("segment version conflict")
+		return renderRecord{}, conflict("segment version conflict")
 	}
 	if countIncluded(job.Segments) == 0 {
-		return nil, errors.New("at least one included segment is required")
+		return renderRecord{}, badRequest("at least one included segment is required")
 	}
 
-	render := &renderRecord{ID: newID("rnd"), JobID: jobID, Status: "queued", Phase: "waiting", Progress: 0}
-	job.Render = render
-	job.Status = "rendering"
-	job.Phase = "rendering_video"
-	job.UpdatedAt = time.Now().UTC()
-	_ = s.store.saveLocked()
-	return render, nil
+	job.Render = &renderRecord{ID: newID("rnd"), JobID: jobID, Status: statusQueued, Phase: phaseWaiting}
+	job.Status = statusRendering
+	job.Phase = phaseRenderingVideo
+	s.store.touchLocked(job)
+	return *job.Render, nil
 }
 
 func (s *Server) runRender(ctx context.Context, jobID string, req renderRequest) {
-	job, ok := s.lookupJob(jobID)
+	result, err := s.render(ctx, jobID, req)
+	s.store.updateJob(jobID, func(job *jobRecord) {
+		if err != nil {
+			job.failRender(err.Error())
+			return
+		}
+		job.Status = statusCompleted
+		job.Phase = phaseComplete
+		job.Progress = 100
+		job.Render.Status = statusCompleted
+		job.Render.Phase = phaseComplete
+		job.Render.Progress = 100
+		job.Render.Result = result
+	})
+}
+
+func (s *Server) render(ctx context.Context, jobID string, req renderRequest) (*renderResultResponse, error) {
+	job, ok := s.store.lookupJob(jobID)
 	if !ok {
-		return
+		return nil, notFound("job not found")
 	}
-	media, ok := s.lookupMedia(job.MediaID)
+	media, ok := s.store.lookupMedia(job.MediaID)
 	if !ok {
-		s.updateRenderProgress(jobID, "failed", "failed", 100, "media not found")
-		return
+		return nil, notFound("media not found")
 	}
 
-	filename := req.Output.Filename
-	if filename == "" {
-		filename = strings.TrimSuffix(media.Filename, filepath.Ext(media.Filename)) + "_trimia.mp4"
-	}
-	outputPath := filepath.Join(s.store.dataDir, "outputs", jobID+"-"+filepath.Base(filename))
-
-	segments := normalizeSegmentResponses(job.Segments)
-	renderSegments := make([]trimia.Segment, 0, len(segments))
-	for _, segment := range segments {
-		renderSegments = append(renderSegments, responseToSegment(segment))
+	filename := strings.TrimSuffix(media.Filename, filepath.Ext(media.Filename)) + "_trimia.mp4"
+	if req.Output.Filename != "" {
+		filename = filepath.Base(req.Output.Filename)
 	}
 
 	cuts := job.cuts()
 	result, err := trimia.Render(ctx, trimia.RenderOptions{
 		InputPath:  media.Path,
-		OutputPath: outputPath,
-		Segments:   renderSegments,
+		OutputPath: s.store.outputPath(jobID, filename),
+		Segments:   toRenderSegments(job.Segments),
 		Overwrite:  req.Output.Overwrite,
 		Cuts:       &cuts,
 		Progress: func(phase string, percent float64) {
-			s.updateRenderProgress(jobID, "running", apiPhase(phase), percent, "")
+			s.store.trackJob(jobID, func(job *jobRecord) {
+				job.Phase = apiPhase(phase)
+				job.Progress = percent
+				job.Render.Status = statusRunning
+				job.Render.Phase = job.Phase
+				job.Render.Progress = percent
+			})
 		},
 		RenderMode:   req.RenderOptions.RenderMode,
 		VideoEncoder: req.RenderOptions.Encoder,
@@ -125,21 +126,10 @@ func (s *Server) runRender(ctx context.Context, jobID string, req renderRequest)
 		AudioRate:    req.RenderOptions.AudioRate,
 	})
 	if err != nil {
-		s.updateRenderProgress(jobID, "failed", "failed", 100, err.Error())
-		return
+		return nil, err
 	}
 
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
-	job = s.store.jobs[jobID]
-	job.Status = "completed"
-	job.Phase = "complete"
-	job.Progress = 100
-	job.UpdatedAt = time.Now().UTC()
-	job.Render.Status = "completed"
-	job.Render.Phase = "complete"
-	job.Render.Progress = 100
-	job.Render.Result = &renderResultResponse{
+	return &renderResultResponse{
 		OutputMediaID:         newID("out"),
 		Filename:              filename,
 		DownloadURL:           "/api/jobs/" + jobID + "/download",
@@ -147,7 +137,5 @@ func (s *Server) runRender(ctx context.Context, jobID string, req renderRequest)
 		OutputDurationSeconds: result.OutputDurationSeconds,
 		RemovedSeconds:        result.RemovedSeconds,
 		RemovedPercent:        result.RemovedPercent,
-		path:                  outputPath,
-	}
-	_ = s.store.saveLocked()
+	}, nil
 }

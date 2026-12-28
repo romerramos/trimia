@@ -1,8 +1,8 @@
 package api
 
 import (
+	"cmp"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -43,18 +43,13 @@ func NewServer(opts Options) (*Server, error) {
 		dataDir = filepath.Join(os.TempDir(), "trimia-api")
 	}
 
-	for _, dir := range []string{dataDir, filepath.Join(dataDir, "uploads"), filepath.Join(dataDir, "outputs"), filepath.Join(dataDir, "previews"), filepath.Join(dataDir, "waveforms"), filepath.Join(dataDir, "audio")} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("create data directory: %w", err)
-		}
-	}
-
 	maxUploadBytes := opts.MaxUploadBytes
 	if maxUploadBytes <= 0 {
 		maxUploadBytes = defaultMaxUploadBytes
 	}
 
-	store, err := newStore(dataDir)
+	logger := newLogger(opts.LogFormat, os.Stdout)
+	store, err := newStore(dataDir, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -64,44 +59,58 @@ func NewServer(opts Options) (*Server, error) {
 		transcriberProvider: transcription.ProviderOrDefault(opts.TranscriberProvider),
 		store:               store,
 		uploadTokenSecret:   opts.UploadTokenSecret,
-		allowedOrigin:       opts.AllowedOrigin,
+		allowedOrigin:       cmp.Or(opts.AllowedOrigin, "*"),
 		maxUploadBytes:      maxUploadBytes,
-		logger:              newLogger(opts.LogFormat, os.Stdout),
+		logger:              logger,
 	}, nil
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/health", s.handleHealth)
-	mux.HandleFunc("/api/media", s.handleMedia)
-	mux.HandleFunc("/api/media/", s.handleMediaRoute)
-	mux.HandleFunc("/api/jobs", s.handleJobs)
-	mux.HandleFunc("/api/jobs/", s.handleJob)
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("POST /api/media", s.handleUpload)
+	mux.HandleFunc("GET /api/media/{mediaID}", s.withMedia(s.handleGetMedia))
+	mux.HandleFunc("GET /api/media/{mediaID}/source", s.withMedia(s.handleMediaSource))
+	mux.HandleFunc("GET /api/media/{mediaID}/preview", s.withMedia(s.handleMediaPreview))
+	mux.HandleFunc("GET /api/media/{mediaID}/waveform", s.withMedia(s.handleMediaWaveform))
+	mux.HandleFunc("GET /api/jobs", s.handleListJobs)
+	mux.HandleFunc("POST /api/jobs", s.handleCreateJob)
+	mux.HandleFunc("GET /api/jobs/{jobID}", s.withJob(s.handleGetJob))
+	mux.HandleFunc("GET /api/jobs/{jobID}/segments", s.withJob(s.handleGetSegments))
+	mux.HandleFunc("PUT /api/jobs/{jobID}/segments", s.handleUpdateSegments)
+	mux.HandleFunc("GET /api/jobs/{jobID}/render", s.withJob(s.handleGetRender))
+	mux.HandleFunc("POST /api/jobs/{jobID}/render", s.handleCreateRender)
+	mux.HandleFunc("GET /api/jobs/{jobID}/download", s.withJob(s.handleDownload))
 	return s.logRequests(s.cors(mux))
 }
 
-func (s *Server) handleMediaRoute(w http.ResponseWriter, r *http.Request) {
-	_, action := splitMediaPath(r.URL.Path)
-	if action == "source" || action == "preview" {
-		s.handleMediaSource(w, r)
-		return
+// withMedia passes the media in the request path to handler, or answers 404.
+func (s *Server) withMedia(handler func(http.ResponseWriter, *http.Request, *mediaRecord)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		media, ok := s.store.lookupMedia(r.PathValue("mediaID"))
+		if !ok {
+			writeError(w, http.StatusNotFound, "media not found", nil)
+			return
+		}
+		handler(w, r, media)
 	}
-	if action == "waveform" {
-		s.handleMediaWaveform(w, r)
-		return
-	}
+}
 
-	s.handleMediaItem(w, r)
+// withJob passes the job in the request path to handler, or answers 404.
+func (s *Server) withJob(handler func(http.ResponseWriter, *http.Request, *jobRecord)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		job, ok := s.store.lookupJob(r.PathValue("jobID"))
+		if !ok {
+			writeError(w, http.StatusNotFound, "job not found", nil)
+			return
+		}
+		handler(w, r, job)
+	}
 }
 
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := s.allowedOrigin
-		if origin == "" {
-			origin = "*"
-		}
-
-		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Origin", s.allowedOrigin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		w.Header().Set("Vary", "Origin")
@@ -144,19 +153,7 @@ func (s *Server) DataDir() string {
 }
 
 func (s *Server) UploadsDir() string {
-	return filepath.Join(s.store.dataDir, "uploads")
-}
-
-func (s *Server) PreviewsDir() string {
-	return filepath.Join(s.store.dataDir, "previews")
-}
-
-func (s *Server) WaveformsDir() string {
-	return filepath.Join(s.store.dataDir, "waveforms")
-}
-
-func (s *Server) AudioDir() string {
-	return filepath.Join(s.store.dataDir, "audio")
+	return filepath.Join(s.store.dataDir, uploadsDir)
 }
 
 func (s *Server) MaxUploadBytes() int64 {
@@ -168,8 +165,5 @@ func (s *Server) UploadAuthEnabled() bool {
 }
 
 func (s *Server) AllowedOrigin() string {
-	if s.allowedOrigin == "" {
-		return "*"
-	}
 	return s.allowedOrigin
 }

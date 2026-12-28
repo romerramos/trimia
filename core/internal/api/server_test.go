@@ -136,18 +136,11 @@ func TestListJobsIncludesMediaSummary(t *testing.T) {
 	if len(resp.Jobs) != 2 {
 		t.Fatalf("jobs length = %d, want 2", len(resp.Jobs))
 	}
-	if resp.Jobs[0].JobID != "job_new" {
-		t.Fatalf("first job = %q, want job_new", resp.Jobs[0].JobID)
+	if resp.Jobs[0].ID != "job_new" {
+		t.Fatalf("first job = %q, want job_new", resp.Jobs[0].ID)
 	}
 	if resp.Jobs[0].Media == nil || resp.Jobs[0].Media.Filename != "source.mp4" {
 		t.Fatalf("media summary = %#v", resp.Jobs[0].Media)
-	}
-}
-
-func TestSplitJobPath(t *testing.T) {
-	jobID, action := splitJobPath("/api/jobs/job_123/segments")
-	if jobID != "job_123" || action != "segments" {
-		t.Fatalf("got jobID=%q action=%q", jobID, action)
 	}
 }
 
@@ -249,7 +242,7 @@ func TestMediaPreviewEndpointServesProxy(t *testing.T) {
 	if err := os.WriteFile(sourcePath, []byte("source bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	previewPath := filepath.Join(server.PreviewsDir(), "med_test.mp4")
+	previewPath := filepath.Join(dataDir, previewsDir, "med_test.mp4")
 	if err := os.WriteFile(previewPath, []byte("preview bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +310,7 @@ func TestMediaWaveformEndpointServesReadyWaveform(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	waveformPath := filepath.Join(server.WaveformsDir(), "med_test.json")
+	waveformPath := filepath.Join(dataDir, waveformsDir, "med_test.json")
 	if err := os.WriteFile(waveformPath, []byte(`{"mediaId":"med_test","peaks":[[-1,1]]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -385,9 +378,9 @@ func TestStorePersistsMediaAndJobsAcrossServerRestart(t *testing.T) {
 		AudioStatus:     "audio_ready",
 		WaveformStatus:  "waveform_ready",
 		Path:            mediaPath,
-		AudioPath:       filepath.Join(server.AudioDir(), "med_test.wav"),
-		PreviewPath:     filepath.Join(server.PreviewsDir(), "med_test.mp4"),
-		WaveformPath:    filepath.Join(server.WaveformsDir(), "med_test.json"),
+		AudioPath:       filepath.Join(dataDir, audioDir, "med_test.wav"),
+		PreviewPath:     filepath.Join(dataDir, previewsDir, "med_test.mp4"),
+		WaveformPath:    filepath.Join(dataDir, waveformsDir, "med_test.json"),
 		CreatedAt:       time.Now().UTC(),
 	}
 	server.store.jobs["job_test"] = &jobRecord{
@@ -411,10 +404,10 @@ func TestStorePersistsMediaAndJobsAcrossServerRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := restarted.lookupMedia("med_test"); !ok {
+	if _, ok := restarted.store.lookupMedia("med_test"); !ok {
 		t.Fatal("media was not restored")
 	}
-	job, ok := restarted.lookupJob("job_test")
+	job, ok := restarted.store.lookupJob("job_test")
 	if !ok {
 		t.Fatal("job was not restored")
 	}
@@ -424,7 +417,7 @@ func TestStorePersistsMediaAndJobsAcrossServerRestart(t *testing.T) {
 }
 
 func TestNormalizeSegmentResponsesClampsOverlaps(t *testing.T) {
-	segments := normalizeSegmentResponses([]segmentResponse{
+	segments := normalizeSegments([]segmentResponse{
 		{ID: "seg_1", Start: 10, End: 12, Included: true},
 		{ID: "seg_2", Start: 11.5, End: 13, Included: true},
 	})
@@ -441,7 +434,7 @@ func TestNormalizeSegmentResponsesClampsOverlaps(t *testing.T) {
 }
 
 func TestNormalizeSegmentResponsesDropsCoveredSegments(t *testing.T) {
-	segments := normalizeSegmentResponses([]segmentResponse{
+	segments := normalizeSegments([]segmentResponse{
 		{ID: "seg_1", Start: 10, End: 12, Included: true},
 		{ID: "seg_2", Start: 10, End: 13, Included: true},
 	})

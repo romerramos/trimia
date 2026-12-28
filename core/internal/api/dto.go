@@ -21,29 +21,9 @@ type listJobsResponse struct {
 }
 
 type jobSummaryResponse struct {
-	JobID     string            `json:"jobId"`
-	MediaID   string            `json:"mediaId"`
-	Filename  string            `json:"filename,omitempty"`
-	Status    string            `json:"status"`
-	Phase     string            `json:"phase"`
-	Progress  float64           `json:"progress"`
-	Analysis  *analysisResponse `json:"analysis,omitempty"`
-	Error     string            `json:"error,omitempty"`
-	CreatedAt string            `json:"createdAt"`
-	UpdatedAt string            `json:"updatedAt"`
-	Media     *mediaSummary     `json:"media,omitempty"`
-}
-
-type mediaSummary struct {
-	MediaID         string  `json:"mediaId"`
-	Filename        string  `json:"filename"`
-	ContentType     string  `json:"contentType"`
-	SizeBytes       int64   `json:"sizeBytes"`
-	DurationSeconds float64 `json:"durationSeconds"`
-	Status          string  `json:"status"`
-	PreviewStatus   string  `json:"previewStatus"`
-	WaveformStatus  string  `json:"waveformStatus"`
-	CreatedAt       string  `json:"createdAt"`
+	jobRecord
+	Filename string       `json:"filename,omitempty"`
+	Media    *mediaRecord `json:"media,omitempty"`
 }
 
 type analysisResponse struct {
@@ -139,5 +119,4 @@ type renderResultResponse struct {
 	OutputDurationSeconds float64 `json:"outputDurationSeconds"`
 	RemovedSeconds        float64 `json:"removedSeconds"`
 	RemovedPercent        float64 `json:"removedPercent"`
-	path                  string
 }
