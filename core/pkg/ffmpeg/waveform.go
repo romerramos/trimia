@@ -7,8 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
-	"strings"
+	"strconv"
 )
 
 const defaultWaveformSamplesPerSecond = 80
@@ -42,11 +41,6 @@ func (*Client) GenerateWaveform(ctx context.Context, opts WaveformOptions) (*Wav
 		samplesPerSecond = defaultWaveformSamplesPerSecond
 	}
 
-	audiowaveformPath, err := exec.LookPath("audiowaveform")
-	if err != nil {
-		return nil, errors.New("audiowaveform executable not found in PATH")
-	}
-
 	file, err := os.CreateTemp("", "trimia-waveform-*.json")
 	if err != nil {
 		return nil, fmt.Errorf("create waveform temp file: %w", err)
@@ -57,21 +51,13 @@ func (*Client) GenerateWaveform(ctx context.Context, opts WaveformOptions) (*Wav
 	}
 	defer os.Remove(outputPath)
 
-	args := []string{
+	if _, err := runTool(ctx, "audiowaveform",
 		"-i", opts.InputPath,
 		"-o", outputPath,
-		"--pixels-per-second", fmt.Sprintf("%d", samplesPerSecond),
+		"--pixels-per-second", strconv.Itoa(samplesPerSecond),
 		"--bits", "8",
-	}
-	cmd := exec.CommandContext(ctx, audiowaveformPath, args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		message := strings.TrimSpace(string(output))
-		if message == "" {
-			return nil, fmt.Errorf("generate waveform: %w", err)
-		}
-
-		return nil, fmt.Errorf("generate waveform: %w: %s", err, message)
+	); err != nil {
+		return nil, fmt.Errorf("generate waveform: %w", err)
 	}
 
 	contents, err := os.ReadFile(outputPath)

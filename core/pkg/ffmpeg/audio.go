@@ -2,12 +2,8 @@ package ffmpeg
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -56,30 +52,9 @@ func (*Client) ExtractAudio(ctx context.Context, opts ExtractAudioOptions) error
 		return err
 	}
 
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return errors.New("ffmpeg executable not found in PATH")
+	if err := runFFmpeg(ctx, args, opts.LogWriter, opts.Progress, opts.Duration); err != nil {
+		return fmt.Errorf("extract audio: %w", err)
 	}
-
-	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
-	if opts.LogWriter != nil || opts.Progress != nil {
-		if err := runWithProgress(cmd, opts.LogWriter, opts.Progress, opts.Duration); err != nil {
-			return fmt.Errorf("extract audio: %w", err)
-		}
-
-		return nil
-	}
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		message := strings.TrimSpace(string(output))
-		if message == "" {
-			return fmt.Errorf("extract audio: %w", err)
-		}
-
-		return fmt.Errorf("extract audio: %w: %s", err, message)
-	}
-
 	return nil
 }
 
@@ -89,38 +64,20 @@ func (*Client) DetectSilence(ctx context.Context, opts DetectSilenceOptions) ([]
 		return nil, err
 	}
 
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return nil, errors.New("ffmpeg executable not found in PATH")
-	}
-
-	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
-	output, err := cmd.CombinedOutput()
+	output, err := runTool(ctx, "ffmpeg", args...)
 	if opts.LogWriter != nil && len(output) > 0 {
 		_, _ = opts.LogWriter.Write(output)
 	}
 	if err != nil {
-		message := strings.TrimSpace(string(output))
-		if message == "" {
-			return nil, fmt.Errorf("detect silence: %w", err)
-		}
-		return nil, fmt.Errorf("detect silence: %w: %s", err, message)
+		return nil, fmt.Errorf("detect silence: %w", err)
 	}
 
 	return parseSilenceRanges(string(output)), nil
 }
 
 func detectSilenceArgs(opts DetectSilenceOptions) ([]string, error) {
-	if opts.AudioPath == "" {
-		return nil, errors.New("audio path is required")
-	}
-
-	inputInfo, err := os.Stat(opts.AudioPath)
-	if err != nil {
-		return nil, fmt.Errorf("audio file: %w", err)
-	}
-	if inputInfo.IsDir() {
-		return nil, errors.New("audio path must be a file")
+	if err := requireFile("audio", opts.AudioPath); err != nil {
+		return nil, err
 	}
 
 	noiseDB := opts.NoiseDB
@@ -165,49 +122,15 @@ func parseSilenceRanges(output string) []SilenceRange {
 }
 
 func extractAudioArgs(opts ExtractAudioOptions) ([]string, error) {
-	if opts.InputPath == "" {
-		return nil, errors.New("input path is required")
+	if err := prepareInputOutput(opts.InputPath, opts.OutputPath, opts.Overwrite); err != nil {
+		return nil, err
 	}
 
-	if opts.OutputPath == "" {
-		return nil, errors.New("output path is required")
-	}
-
-	inputInfo, err := os.Stat(opts.InputPath)
-	if err != nil {
-		return nil, fmt.Errorf("input file: %w", err)
-	}
-
-	if inputInfo.IsDir() {
-		return nil, errors.New("input path must be a file")
-	}
-
-	if !opts.Overwrite {
-		if _, err := os.Stat(opts.OutputPath); err == nil {
-			return nil, errors.New("output file already exists")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("output file: %w", err)
-		}
-	}
-
-	if err := os.MkdirAll(filepath.Dir(opts.OutputPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create output directory: %w", err)
-	}
-
-	args := []string{
+	return []string{
 		"-hide_banner",
 		"-nostdin",
 		"-progress", "pipe:1",
-	}
-
-	if opts.Overwrite {
-		args = append(args, "-y")
-	} else {
-		args = append(args, "-n")
-	}
-
-	args = append(
-		args,
+		overwriteFlag(opts.Overwrite),
 		"-i", opts.InputPath,
 		"-vn",
 		"-map", "a:0",
@@ -215,7 +138,5 @@ func extractAudioArgs(opts ExtractAudioOptions) ([]string, error) {
 		"-ar", "16000",
 		"-c:a", "pcm_s16le",
 		opts.OutputPath,
-	)
-
-	return args, nil
+	}, nil
 }

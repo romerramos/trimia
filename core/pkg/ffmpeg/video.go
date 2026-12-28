@@ -1,15 +1,17 @@
 package ffmpeg
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -66,17 +68,13 @@ type PreviewProxyOptions struct {
 	Progress   ProgressFunc
 }
 
-func CutVideo(ctx context.Context, opts CutVideoOptions) error {
-	return NewClient().CutVideo(ctx, opts)
-}
-
 func (*Client) CutVideo(ctx context.Context, opts CutVideoOptions) error {
 	segments, err := PrepareSegments(opts.Segments, opts.PreRoll, opts.PostRoll, opts.MergeGap, opts.MinPiece)
 	if err != nil {
 		return err
 	}
 
-	if err := validateCutVideoOptions(opts); err != nil {
+	if err := prepareInputOutput(opts.InputPath, opts.OutputPath, opts.Overwrite); err != nil {
 		return err
 	}
 
@@ -109,31 +107,10 @@ func (*Client) CutVideo(ctx context.Context, opts CutVideoOptions) error {
 		return fmt.Errorf("close filter script: %w", err)
 	}
 
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return errors.New("ffmpeg executable not found in PATH")
+	args := cutVideoArgs(opts, filterScriptOption(ctx), filterPath)
+	if err := runFFmpeg(ctx, args, opts.LogWriter, opts.Progress, TotalDuration(segments)); err != nil {
+		return fmt.Errorf("cut video: %w", err)
 	}
-
-	args := cutVideoArgs(opts, filterPath)
-	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
-	if opts.LogWriter != nil || opts.Progress != nil {
-		if err := runWithProgress(cmd, opts.LogWriter, opts.Progress, totalSegmentDuration(segments)); err != nil {
-			return fmt.Errorf("cut video: %w", err)
-		}
-
-		return nil
-	}
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		message := strings.TrimSpace(string(output))
-		if message == "" {
-			return fmt.Errorf("cut video: %w", err)
-		}
-
-		return fmt.Errorf("cut video: %w: %s", err, message)
-	}
-
 	return nil
 }
 
@@ -142,100 +119,13 @@ func CreatePreviewProxy(ctx context.Context, opts PreviewProxyOptions) error {
 }
 
 func (*Client) CreatePreviewProxy(ctx context.Context, opts PreviewProxyOptions) error {
-	if err := validatePreviewProxyOptions(opts); err != nil {
+	if err := prepareInputOutput(opts.InputPath, opts.OutputPath, opts.Overwrite); err != nil {
 		return err
 	}
 
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return errors.New("ffmpeg executable not found in PATH")
+	if err := runFFmpeg(ctx, previewProxyArgs(opts), opts.LogWriter, opts.Progress, opts.Duration); err != nil {
+		return fmt.Errorf("create preview proxy: %w", err)
 	}
-
-	cmd := exec.CommandContext(ctx, ffmpegPath, previewProxyArgs(opts)...)
-	if opts.LogWriter != nil || opts.Progress != nil {
-		if err := runWithProgress(cmd, opts.LogWriter, opts.Progress, opts.Duration); err != nil {
-			return fmt.Errorf("create preview proxy: %w", err)
-		}
-
-		return nil
-	}
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		message := strings.TrimSpace(string(output))
-		if message == "" {
-			return fmt.Errorf("create preview proxy: %w", err)
-		}
-
-		return fmt.Errorf("create preview proxy: %w: %s", err, message)
-	}
-
-	return nil
-}
-
-func validatePreviewProxyOptions(opts PreviewProxyOptions) error {
-	if opts.InputPath == "" {
-		return errors.New("input path is required")
-	}
-
-	if opts.OutputPath == "" {
-		return errors.New("output path is required")
-	}
-
-	inputInfo, err := os.Stat(opts.InputPath)
-	if err != nil {
-		return fmt.Errorf("input file: %w", err)
-	}
-
-	if inputInfo.IsDir() {
-		return errors.New("input path must be a file")
-	}
-
-	if !opts.Overwrite {
-		if _, err := os.Stat(opts.OutputPath); err == nil {
-			return errors.New("output file already exists")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("output file: %w", err)
-		}
-	}
-
-	if err := os.MkdirAll(filepath.Dir(opts.OutputPath), 0o755); err != nil {
-		return fmt.Errorf("create output directory: %w", err)
-	}
-
-	return nil
-}
-
-func validateCutVideoOptions(opts CutVideoOptions) error {
-	if opts.InputPath == "" {
-		return errors.New("input path is required")
-	}
-
-	if opts.OutputPath == "" {
-		return errors.New("output path is required")
-	}
-
-	inputInfo, err := os.Stat(opts.InputPath)
-	if err != nil {
-		return fmt.Errorf("input file: %w", err)
-	}
-
-	if inputInfo.IsDir() {
-		return errors.New("input path must be a file")
-	}
-
-	if !opts.Overwrite {
-		if _, err := os.Stat(opts.OutputPath); err == nil {
-			return errors.New("output file already exists")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("output file: %w", err)
-		}
-	}
-
-	if err := os.MkdirAll(filepath.Dir(opts.OutputPath), 0o755); err != nil {
-		return fmt.Errorf("create output directory: %w", err)
-	}
-
 	return nil
 }
 
@@ -274,9 +164,7 @@ func PrepareSegments(segments []Segment, preRoll, postRoll, mergeGap, minPiece f
 
 		last := &merged[len(merged)-1]
 		if segment.Start <= last.End+mergeGap {
-			if segment.End > last.End {
-				last.End = segment.End
-			}
+			last.End = max(last.End, segment.End)
 			continue
 		}
 
@@ -324,66 +212,57 @@ func joinShortPieces(pieces []Segment, minPiece float64) []Segment {
 func buildConcatFilterScript(segments []Segment, maxHeight int) string {
 	var builder strings.Builder
 	for i, segment := range segments {
-		builder.WriteString(fmt.Sprintf(
+		fmt.Fprintf(&builder,
 			"[0:v]trim=start=%.6f:end=%.6f,setpts=PTS-STARTPTS[v%d];\n",
 			segment.Start,
 			segment.End,
 			i,
-		))
-		builder.WriteString(fmt.Sprintf(
+		)
+		fmt.Fprintf(&builder,
 			"[0:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS[a%d];\n",
 			segment.Start,
 			segment.End,
 			i,
-		))
+		)
 	}
 
 	for i := range segments {
-		builder.WriteString(fmt.Sprintf("[v%d][a%d]", i, i))
+		fmt.Fprintf(&builder, "[v%d][a%d]", i, i)
 	}
 
 	if scale := scaleFilter(maxHeight); scale != "" {
-		builder.WriteString(fmt.Sprintf("concat=n=%d:v=1:a=1[catv][outa];\n[catv]%s[outv]\n", len(segments), scale))
+		fmt.Fprintf(&builder, "concat=n=%d:v=1:a=1[catv][outa];\n[catv]%s[outv]\n", len(segments), scale)
 	} else {
-		builder.WriteString(fmt.Sprintf("concat=n=%d:v=1:a=1[outv][outa]\n", len(segments)))
+		fmt.Fprintf(&builder, "concat=n=%d:v=1:a=1[outv][outa]\n", len(segments))
 	}
 	return builder.String()
 }
 
 func cutVideoSegments(ctx context.Context, opts CutVideoOptions, segments []Segment) error {
-	ffmpegPath, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return errors.New("ffmpeg executable not found in PATH")
-	}
-
 	tempDir, err := os.MkdirTemp("", "trimia-segments-*")
 	if err != nil {
 		return fmt.Errorf("create segments temp directory: %w", err)
 	}
 	defer os.RemoveAll(tempDir)
 
-	totalDuration := totalSegmentDuration(segments)
+	totalDuration := TotalDuration(segments)
 	completedDuration := 0.0
 	chunks := groupSegments(segments)
 	chunkPaths := make([]string, 0, len(chunks))
 	for i, chunk := range chunks {
 		chunkPath := filepath.Join(tempDir, fmt.Sprintf("chunk-%06d.mp4", i))
 		chunkPaths = append(chunkPaths, chunkPath)
-		chunkDuration := totalSegmentDuration(chunk)
+		chunkDuration := TotalDuration(chunk)
 
 		progress := ProgressFunc(nil)
 		if opts.Progress != nil && totalDuration > 0 {
 			progress = func(percent float64) {
 				overall := (completedDuration + chunkDuration*percent/100) / totalDuration * 100
-				if overall > 99.9 {
-					overall = 99.9
-				}
-				opts.Progress(overall)
+				opts.Progress(min(overall, 99.9))
 			}
 		}
 
-		cmd := exec.CommandContext(ctx, ffmpegPath, chunkArgs(opts, chunk, chunkPath)...)
-		if err := runWithProgress(cmd, opts.LogWriter, progress, chunkDuration); err != nil {
+		if err := runFFmpeg(ctx, chunkArgs(opts, chunk, chunkPath), opts.LogWriter, progress, chunkDuration); err != nil {
 			return fmt.Errorf("encode part %d/%d: %w", i+1, len(chunks), err)
 		}
 		completedDuration += chunkDuration
@@ -394,12 +273,7 @@ func cutVideoSegments(ctx context.Context, opts CutVideoOptions, segments []Segm
 		return err
 	}
 
-	cmd := exec.CommandContext(ctx, ffmpegPath, concatArgs(listPath, opts.OutputPath, opts.Overwrite)...)
-	if opts.LogWriter != nil {
-		cmd.Stdout = opts.LogWriter
-		cmd.Stderr = opts.LogWriter
-	}
-	if err := cmd.Run(); err != nil {
+	if err := runFFmpeg(ctx, concatArgs(listPath, opts.OutputPath, opts.Overwrite), opts.LogWriter, nil, 0); err != nil {
 		return fmt.Errorf("concat segments: %w", err)
 	}
 
@@ -425,7 +299,30 @@ func writeConcatList(path string, segmentPaths []string) error {
 	return nil
 }
 
-func cutVideoArgs(opts CutVideoOptions, filterPath string) []string {
+// filterScriptOption is the ffmpeg option that reads a filter graph from a
+// file: ffmpeg 7 added "-/filter_complex" and ffmpeg 8 removed the old one.
+func filterScriptOption(ctx context.Context) string {
+	output, err := runTool(ctx, "ffmpeg", "-version")
+	if err == nil && usesFilterScriptOption(string(output)) {
+		return "-filter_complex_script"
+	}
+	return "-/filter_complex"
+}
+
+var ffmpegVersionPattern = regexp.MustCompile(`^ffmpeg version n?(\d+)\.`)
+
+// usesFilterScriptOption reports whether this is ffmpeg 6 or older. Builds
+// from git have no release number and are taken as recent.
+func usesFilterScriptOption(versionOutput string) bool {
+	match := ffmpegVersionPattern.FindStringSubmatch(versionOutput)
+	if match == nil {
+		return false
+	}
+	major, err := strconv.Atoi(match[1])
+	return err == nil && major < 7
+}
+
+func cutVideoArgs(opts CutVideoOptions, filterOption, filterPath string) []string {
 	settings := cutSettings(opts)
 
 	args := []string{
@@ -433,30 +330,19 @@ func cutVideoArgs(opts CutVideoOptions, filterPath string) []string {
 		"-nostdin",
 		"-progress", "pipe:1",
 		"-stats",
-	}
-	if opts.Overwrite {
-		args = append(args, "-y")
-	} else {
-		args = append(args, "-n")
-	}
-
-	args = append(
-		args,
+		overwriteFlag(opts.Overwrite),
 		"-i", opts.InputPath,
-		"-filter_complex_script", filterPath,
+		filterOption, filterPath,
 		"-map", "[outv]",
 		"-map", "[outa]",
-	)
+	}
 	args = append(args, videoEncodeArgs(settings)...)
-	args = append(
-		args,
+	return append(args,
 		"-c:a", settings.audioCodec,
 		"-b:a", settings.audioRate,
 		"-movflags", "+faststart",
 		opts.OutputPath,
 	)
-
-	return args
 }
 
 type encodingSettings struct {
@@ -468,32 +354,12 @@ type encodingSettings struct {
 }
 
 func cutSettings(opts CutVideoOptions) encodingSettings {
-	audioCodec := opts.AudioCodec
-	if audioCodec == "" {
-		audioCodec = defaultAudioCodec
-	}
-
-	crf := opts.CRF
-	if crf == 0 {
-		crf = defaultCRF
-	}
-
-	preset := opts.Preset
-	if preset == "" {
-		preset = defaultPreset
-	}
-
-	audioRate := opts.AudioRate
-	if audioRate == "" {
-		audioRate = defaultAudioRate
-	}
-
 	return encodingSettings{
 		encoder:    opts.Encoder,
-		audioCodec: audioCodec,
-		crf:        crf,
-		preset:     preset,
-		audioRate:  audioRate,
+		audioCodec: cmp.Or(opts.AudioCodec, defaultAudioCodec),
+		crf:        cmp.Or(opts.CRF, defaultCRF),
+		preset:     cmp.Or(opts.Preset, defaultPreset),
+		audioRate:  cmp.Or(opts.AudioRate, defaultAudioRate),
 	}
 }
 
@@ -578,92 +444,50 @@ func chunkArgs(opts CutVideoOptions, chunk []Segment, outputPath string) []strin
 }
 
 func previewProxyArgs(opts PreviewProxyOptions) []string {
-	maxWidth := opts.MaxWidth
-	if maxWidth == 0 {
-		maxWidth = 1280
-	}
+	gopSize := strconv.Itoa(cmp.Or(opts.GOPSize, 30))
 
-	crf := opts.CRF
-	if crf == 0 {
-		crf = 24
-	}
-
-	preset := opts.Preset
-	if preset == "" {
-		preset = defaultPreset
-	}
-
-	audioRate := opts.AudioRate
-	if audioRate == "" {
-		audioRate = "128k"
-	}
-
-	gopSize := opts.GOPSize
-	if gopSize == 0 {
-		gopSize = 30
-	}
-
-	args := []string{
+	return []string{
 		"-hide_banner",
 		"-nostdin",
 		"-progress", "pipe:1",
 		"-stats",
-	}
-	if opts.Overwrite {
-		args = append(args, "-y")
-	} else {
-		args = append(args, "-n")
-	}
-
-	args = append(
-		args,
+		overwriteFlag(opts.Overwrite),
 		"-fflags", "+genpts",
 		"-i", opts.InputPath,
-		"-vf", fmt.Sprintf("setpts=PTS-STARTPTS,scale='min(%d,iw)':-2", maxWidth),
+		"-vf", fmt.Sprintf("setpts=PTS-STARTPTS,scale='min(%d,iw)':-2", cmp.Or(opts.MaxWidth, 1280)),
 		"-c:v", defaultVideoCodec,
-		"-preset", preset,
-		"-crf", fmt.Sprintf("%d", crf),
+		"-preset", cmp.Or(opts.Preset, defaultPreset),
+		"-crf", strconv.Itoa(cmp.Or(opts.CRF, 24)),
 		"-pix_fmt", "yuv420p",
-		"-g", fmt.Sprintf("%d", gopSize),
-		"-keyint_min", fmt.Sprintf("%d", gopSize),
+		"-g", gopSize,
+		"-keyint_min", gopSize,
 		"-sc_threshold", "0",
 		"-bf", "0",
 		"-avoid_negative_ts", "make_zero",
 		"-af", "asetpts=PTS-STARTPTS",
 		"-c:a", defaultAudioCodec,
-		"-b:a", audioRate,
+		"-b:a", cmp.Or(opts.AudioRate, "128k"),
 		"-movflags", "+faststart",
 		opts.OutputPath,
-	)
-
-	return args
+	}
 }
 
 func concatArgs(listPath, outputPath string, overwrite bool) []string {
-	args := []string{
+	return []string{
 		"-hide_banner",
 		"-nostdin",
-	}
-	if overwrite {
-		args = append(args, "-y")
-	} else {
-		args = append(args, "-n")
-	}
-
-	args = append(
-		args,
+		overwriteFlag(overwrite),
 		"-f", "concat",
 		"-safe", "0",
 		"-i", listPath,
 		"-c", "copy",
 		"-movflags", "+faststart",
 		outputPath,
-	)
-
-	return args
+	}
 }
 
-func totalSegmentDuration(segments []Segment) float64 {
+// TotalDuration adds up the lengths of the segments.
+func TotalDuration(segments []Segment) float64 {
 	total := 0.0
 	for _, segment := range segments {
 		total += segment.End - segment.Start

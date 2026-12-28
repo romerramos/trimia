@@ -58,7 +58,7 @@ func TestCutVideoArgsDefaultsToHighQualityFastPreset(t *testing.T) {
 		InputPath:  "input.mp4",
 		OutputPath: "output.mp4",
 		Overwrite:  true,
-	}, "/tmp/filter.txt")
+	}, "-/filter_complex", "/tmp/filter.txt")
 
 	want := []string{
 		"-hide_banner",
@@ -67,7 +67,7 @@ func TestCutVideoArgsDefaultsToHighQualityFastPreset(t *testing.T) {
 		"-stats",
 		"-y",
 		"-i", "input.mp4",
-		"-filter_complex_script", "/tmp/filter.txt",
+		"-/filter_complex", "/tmp/filter.txt",
 		"-map", "[outv]",
 		"-map", "[outa]",
 		"-c:v", "libx264",
