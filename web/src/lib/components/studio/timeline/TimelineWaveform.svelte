@@ -33,10 +33,11 @@
 	}
 
 	onMount(async () => {
+		const { default: WaveSurfer } = await import('wavesurfer.js');
+		// The component may be gone by the time the import finishes.
 		if (!container) {
 			return;
 		}
-		const { default: WaveSurfer } = await import('wavesurfer.js');
 
 		wavesurfer = WaveSurfer.create({
 			container,

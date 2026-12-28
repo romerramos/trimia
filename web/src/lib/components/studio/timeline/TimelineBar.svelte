@@ -8,6 +8,7 @@
 		item,
 		index,
 		width,
+		saving,
 		savingSegmentId,
 		onSeek,
 		onAddGap,
@@ -16,6 +17,7 @@
 		item: TimelineItem;
 		index: number;
 		width: string;
+		saving: boolean;
 		savingSegmentId: string;
 		onSeek: (time: number) => void;
 		onAddGap: (item: TimelineItem) => void;
@@ -38,7 +40,7 @@
 	>
 		<ContextMenu.Item
 			class="relative flex cursor-default items-center rounded-sm px-2 py-1.5 text-sm transition-colors outline-none select-none hover:bg-accent hover:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50"
-			disabled={!!item.segmentId && savingSegmentId === item.segmentId}
+			disabled={saving}
 			onSelect={() => {
 				if (item.kind === 'gap') {
 					onAddGap(item);

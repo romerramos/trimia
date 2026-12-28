@@ -12,12 +12,10 @@
 		itemWidth,
 		playheadLeft,
 		rangeStyle,
-		resolveAcceptedDragTime
+		resolveAcceptedDragTime,
+		zoomedPixelsPerSecond
 	} from './helpers';
 	import type { TimelineItem, TimelineZoom } from './types';
-
-	const pixelsPerSecond = 48;
-	const dragPixelsPerSecond = pixelsPerSecond * 1.4;
 
 	let {
 		items,
@@ -28,6 +26,7 @@
 		removedDuration,
 		currentSourceTime,
 		playingPreview,
+		saving,
 		savingSegmentId,
 		onSeek,
 		onAddGap,
@@ -43,6 +42,7 @@
 		removedDuration: number;
 		currentSourceTime: number;
 		playingPreview: boolean;
+		saving: boolean;
 		savingSegmentId: string;
 		onSeek: (time: number) => void;
 		onAddGap: (item: TimelineItem) => void;
@@ -52,12 +52,13 @@
 	} = $props();
 
 	let zoom = $state<TimelineZoom>('playhead');
-	let timelineElement = $state<HTMLDivElement>();
 	let scrollElement = $state<HTMLDivElement>();
 	let draggingPlayhead = $state(false);
 	let dragSourceTime = $state(0);
 	let lastDragClientX = $state(0);
 
+	const pixelsPerSecond = $derived(zoomedPixelsPerSecond(duration));
+	const dragPixelsPerSecond = $derived(pixelsPerSecond * 1.4);
 	const timelineContentWidth = $derived(contentWidth(duration, zoom, pixelsPerSecond));
 	const removedRanges = $derived(segments.removedRanges(previewRanges, duration));
 	const playheadPosition = $derived(
@@ -65,10 +66,6 @@
 	);
 
 	$effect(() => {
-		if (zoom !== 'playhead' || !scrollElement || duration <= 0) {
-			return;
-		}
-
 		if (playingPreview) {
 			centerOnTime(currentSourceTime);
 		}
@@ -159,11 +156,7 @@
 						'w-full'
 					].join(' ')}
 				>
-					<div
-						bind:this={timelineElement}
-						class="relative pt-3"
-						style={`width: ${timelineContentWidth}`}
-					>
+					<div class="relative pt-3" style={`width: ${timelineContentWidth}`}>
 						<div
 							class="absolute top-0 bottom-0 z-10 -translate-x-1/2"
 							style={`left: ${playheadPosition}`}
@@ -188,6 +181,7 @@
 									{item}
 									{index}
 									width={itemWidth(item, duration, zoom, pixelsPerSecond)}
+									{saving}
 									{savingSegmentId}
 									{onSeek}
 									{onAddGap}

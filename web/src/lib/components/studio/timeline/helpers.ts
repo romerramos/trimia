@@ -105,8 +105,16 @@ export function rangeStyle(
 	return `left: ${(range.start / duration) * 100}%; width: ${((range.end - range.start) / duration) * 100}%`;
 }
 
+// Short videos are stretched to a minimum width. Everything drawn on the track has to use
+// this one scale, or it drifts away from the waveform.
+export function zoomedPixelsPerSecond(duration: number) {
+	const base = 48;
+	const minimumTrackWidth = 960;
+	return duration > 0 ? Math.max(base, minimumTrackWidth / duration) : base;
+}
+
 export function contentWidth(duration: number, zoom: TimelineZoom, pixelsPerSecond: number) {
-	return zoom === 'fit' ? '100%' : `${Math.max(duration * pixelsPerSecond, 960)}px`;
+	return zoom === 'fit' ? '100%' : `${duration * pixelsPerSecond}px`;
 }
 
 export function playheadLeft(
