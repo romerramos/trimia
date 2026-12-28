@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -94,12 +95,10 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 		Language:            opts.Language,
 		DetectLanguage:      opts.DetectLanguage,
 	})
-	preRoll := valueOrDefault(opts.PreRoll, defaultPreRoll)
-	postRoll := valueOrDefault(opts.PostRoll, defaultPostRoll)
-	mergeGap := valueOrDefault(opts.MergeGap, defaultMergeGap)
+	cuts := cutsOrDefault(opts.Cuts)
 
 	p.logf("analyze: input=%s", opts.InputPath)
-	p.logf("analyze: options pre_roll=%.3f post_roll=%.3f merge_gap=%.3f detect_language=%t language=%q keep_temp_files=%t", preRoll, postRoll, mergeGap, processOpts.DetectLanguage, processOpts.Language, opts.KeepTempFiles)
+	p.logf("analyze: options cuts=%+v detect_language=%t language=%q keep_temp_files=%t", cuts, processOpts.DetectLanguage, processOpts.Language, opts.KeepTempFiles)
 	p.logf("probe input: starting")
 	inputDuration, err := p.mediaProcessor.ProbeDuration(ctx, opts.InputPath)
 	if err != nil {
@@ -180,7 +179,7 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 	p.logf("segments: clean=%d filler_words=%d", len(cleanSegments), len(transcript.FillerWords))
 
 	segments := toSegments(cleanSegments)
-	estimatedOutputDuration := estimateOutputDuration(segments, preRoll, postRoll, mergeGap)
+	estimatedOutputDuration := estimateOutputDuration(segments, cuts)
 	estimatedRemovedSeconds := inputDuration - estimatedOutputDuration
 	estimatedRemovedPercent := 0.0
 	if inputDuration > 0 {
@@ -226,9 +225,7 @@ func (p pipeline) Render(ctx context.Context, opts RenderOptions) (*RenderResult
 	}
 	p.Progress = opts.Progress
 
-	preRoll := valueOrDefault(opts.PreRoll, defaultPreRoll)
-	postRoll := valueOrDefault(opts.PostRoll, defaultPostRoll)
-	mergeGap := valueOrDefault(opts.MergeGap, defaultMergeGap)
+	cuts := cutsOrDefault(opts.Cuts)
 	ffmpegSegments := toFFmpegSegments(opts.Segments)
 
 	p.logf("render: input=%s output=%s segments=%d", opts.InputPath, opts.OutputPath, len(ffmpegSegments))
@@ -240,18 +237,25 @@ func (p pipeline) Render(ctx context.Context, opts RenderOptions) (*RenderResult
 	p.logf("probe input: completed duration=%.2fs", inputDuration)
 
 	p.logf("cut video: starting segments=%d", len(ffmpegSegments))
+	p.logf("cut video: options cuts=%+v", cuts)
+	if pieces, err := cuts.Pieces(opts.Segments); err == nil {
+		p.logf("cut video: %s", describeCuts(pieces))
+	}
 	p.progress("Rendering video", 0)
 	if err := p.mediaProcessor.CutVideo(ctx, ffmpeg.CutVideoOptions{
 		InputPath:  opts.InputPath,
 		OutputPath: opts.OutputPath,
 		Segments:   ffmpegSegments,
 		Overwrite:  opts.Overwrite,
-		PreRoll:    preRoll,
-		PostRoll:   postRoll,
-		MergeGap:   mergeGap,
+		PreRoll:    cuts.PreRoll,
+		PostRoll:   cuts.PostRoll,
+		MergeGap:   cuts.MergeGap,
+		MinPiece:   cuts.MinPiece,
 		LogWriter:  p.logWriter,
 		Progress:   p.phaseProgress("Rendering video"),
 		RenderMode: opts.RenderMode,
+		Encoder:    opts.VideoEncoder,
+		MaxHeight:  opts.MaxHeight,
 		Preset:     opts.VideoPreset,
 		CRF:        opts.VideoCRF,
 		AudioRate:  opts.AudioRate,
@@ -353,4 +357,23 @@ func createRunLog(logDir string) (*os.File, string, error) {
 	}
 
 	return file, path, nil
+}
+
+// describeCuts summarizes how choppy the edit is: how often the video jumps
+// and how short the kept pieces get.
+func describeCuts(pieces []ffmpeg.Segment) string {
+	if len(pieces) == 0 {
+		return "pieces=0"
+	}
+	kept, shortest, under1s := 0.0, math.Inf(1), 0
+	for _, piece := range pieces {
+		duration := piece.End - piece.Start
+		kept += duration
+		shortest = math.Min(shortest, duration)
+		if duration < 1 {
+			under1s++
+		}
+	}
+	cuts := len(pieces) - 1
+	return fmt.Sprintf("pieces=%d cuts=%d cuts_per_minute=%.1f shortest_piece=%.2fs pieces_under_1s=%d kept=%.2fs", len(pieces), cuts, float64(cuts)/kept*60, shortest, under1s, kept)
 }

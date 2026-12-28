@@ -239,12 +239,12 @@ Create an analysis job:
     "removeFillerWords": true,
     "language": "",
     "detectLanguage": true,
-    "preRoll": 0.03,
-    "postRoll": 0.06,
-    "mergeGap": 0.12
+    "cutStyle": "gentle"
   }
 }
 ```
+
+`cutStyle` is one of the [cut styles](#cut-styles) and defaults to `gentle`. `GET /api/jobs/{jobId}/segments` returns the job's `cutStyle`, the available `cutStyles`, and `pieces`: the parts of the input the render keeps, after the style's padding and joining. Show these to preview the result exactly.
 
 Save reviewed segments:
 
@@ -260,9 +260,12 @@ Save reviewed segments:
       "source": "whispercpp",
       "included": true
     }
-  ]
+  ],
+  "cutStyle": "relaxed"
 }
 ```
+
+`cutStyle` is optional and changes the job's cut style without analyzing again; the response includes the new `pieces`. Segments can be edited and rendered again after a render completes.
 
 Start a render:
 
@@ -275,6 +278,8 @@ Start a render:
   },
   "renderOptions": {
     "renderMode": "segments",
+    "encoder": "auto",
+    "maxHeight": 1080,
     "preset": "veryfast",
     "crf": 18,
     "audioRate": "320k"
@@ -291,10 +296,21 @@ Common options:
   demo.mov \
   --output demo_trimmed.mp4 \
   --language en \
-  --pre-roll 0.03 \
-  --post-roll 0.06 \
-  --merge-gap 0.12
+  --cuts relaxed
 ```
+
+### Cut styles
+
+`--cuts` sets how much of the pauses Trimia keeps. Cuts only land where the audio is actually quiet, and every cut gets a short audio fade.
+
+| Style | Keeps pauses under | Notes |
+| --- | --- | --- |
+| `tight` | ~0.2 s | Cuts nearly every pause; fastest pace, can feel choppy. |
+| `snappy` | ~0.4 s | |
+| `gentle` (default) | ~0.5 s | Kept pieces are at least 0.5 s, so cuts are spaced out. |
+| `relaxed` | ~0.7 s | Only long pauses are cut. |
+
+The detailed flags `--pre-roll`, `--post-roll`, `--merge-gap` and `--min-piece` override single settings of the chosen style, for example `--cuts gentle --min-piece 1`.
 
 Available flags:
 
@@ -302,16 +318,20 @@ Available flags:
 - `--input`: input video path, as an alternative to the positional argument.
 - `--output`: output video path. Defaults to `<input-name>_trimia.mp4` next to the input.
 - `--overwrite`: overwrite the output file. Defaults to `true`.
-- `--language`: Deepgram language code. Leave empty to use language detection.
-- `--detect-language`: ask Deepgram to detect the spoken language. Defaults to `true`.
-- `--pre-roll`: seconds to keep before each speech segment. Defaults to `0.03`.
-- `--post-roll`: seconds to keep after each speech segment. Defaults to `0.06`.
-- `--merge-gap`: merge speech segments separated by this many seconds. Defaults to `0.12`.
+- `--language`: spoken language code, for example `en` or `es`. Leave empty to detect it per video.
+- `--detect-language`: ask the transcriber to detect the spoken language. Defaults to `true`.
+- `--cuts`: cut style, `tight`, `snappy`, `gentle` or `relaxed` (see [Cut styles](#cut-styles)). Defaults to `gentle`.
+- `--pre-roll`: override the cut style's seconds kept before each speech segment.
+- `--post-roll`: override the cut style's seconds kept after each speech segment.
+- `--merge-gap`: override the cut style's longest pause (after pre- and post-roll) that is kept instead of cut.
+- `--min-piece`: override the cut style's shortest kept piece; shorter pieces are joined to their nearer neighbour.
 - `--keep-temp-files`: keep the intermediate extracted audio file. Defaults to `false`.
 - `--log-dir`: write a timestamped run log to the given directory.
-- `--render-mode`: video render mode, either `segments` or `filter`. Defaults to `segments`.
-- `--preset`: x264 preset for rendering. Defaults to `veryfast`.
-- `--crf`: x264 CRF quality. Lower means higher quality. Defaults to `18`.
+- `--render-mode`: video render mode, either `segments` or `filter`. `segments` renders the video in parts of up to 50 cuts, decoding each part once. Defaults to `segments`.
+- `--encoder`: video encoder, `auto`, `nvenc` or `x264`. `auto` uses the NVIDIA GPU (NVENC) when one is available, which is about twice as fast for 4K video with slightly larger files, and otherwise x264 on the CPU. Defaults to `auto`.
+- `--preset`: encoding speed preset, using x264 names (`ultrafast` to `veryslow`); NVENC uses the closest equivalent. Defaults to `veryfast`.
+- `--crf`: video quality. Lower means higher quality. With NVENC it sets a constant quality (`-cq`) that matches x264's quality. Defaults to `18`.
+- `--max-height`: limit the output height in pixels, keeping the aspect ratio, for example `1080` to turn a 4K recording into 1080p. Never upscales. Defaults to `0` (keep the input size).
 - `--audio-rate`: output audio bitrate. Defaults to `320k`.
 
 ## Logs

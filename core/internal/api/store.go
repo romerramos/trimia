@@ -40,11 +40,12 @@ type jobRecord struct {
 	Phase     string                `json:"phase"`
 	Progress  float64               `json:"progress"`
 	Options   trimia.AnalyzeOptions `json:"-"`
+	CutStyle  string                `json:"cutStyle"`
 	Analysis  *analysisResponse     `json:"analysis,omitempty"`
 	Segments  []segmentResponse     `json:"-"`
 	Version   int                   `json:"-"`
 	Error     string                `json:"error,omitempty"`
-	Render    *renderRecord         `json:"-"`
+	Render    *renderRecord         `json:"render,omitempty"`
 	CreatedAt time.Time             `json:"createdAt"`
 	UpdatedAt time.Time             `json:"updatedAt"`
 }
@@ -90,6 +91,7 @@ type jobSnapshot struct {
 	Phase     string                 `json:"phase"`
 	Progress  float64                `json:"progress"`
 	Options   analyzeOptionsSnapshot `json:"options"`
+	CutStyle  string                 `json:"cutStyle,omitempty"`
 	Analysis  *analysisResponse      `json:"analysis,omitempty"`
 	Segments  []segmentResponse      `json:"segments,omitempty"`
 	Version   int                    `json:"version"`
@@ -100,18 +102,15 @@ type jobSnapshot struct {
 }
 
 type analyzeOptionsSnapshot struct {
-	InputPath           string   `json:"inputPath"`
-	AudioPath           string   `json:"audioPath,omitempty"`
-	TranscriberProvider string   `json:"transcriberProvider,omitempty"`
-	RemoveSilence       bool     `json:"removeSilence"`
-	RemoveFillerWords   bool     `json:"removeFillerWords"`
-	Language            string   `json:"language"`
-	DetectLanguage      bool     `json:"detectLanguage"`
-	PreRoll             *float64 `json:"preRoll"`
-	PostRoll            *float64 `json:"postRoll"`
-	MergeGap            *float64 `json:"mergeGap"`
-	KeepTempFiles       bool     `json:"keepTempFiles"`
-	LogDir              string   `json:"logDir"`
+	InputPath           string `json:"inputPath"`
+	AudioPath           string `json:"audioPath,omitempty"`
+	TranscriberProvider string `json:"transcriberProvider,omitempty"`
+	RemoveSilence       bool   `json:"removeSilence"`
+	RemoveFillerWords   bool   `json:"removeFillerWords"`
+	Language            string `json:"language"`
+	DetectLanguage      bool   `json:"detectLanguage"`
+	KeepTempFiles       bool   `json:"keepTempFiles"`
+	LogDir              string `json:"logDir"`
 }
 
 type renderSnapshot struct {
@@ -203,12 +202,10 @@ func snapshotJob(job *jobRecord) *jobSnapshot {
 			RemoveFillerWords:   job.Options.RemoveFillerWords,
 			Language:            job.Options.Language,
 			DetectLanguage:      job.Options.DetectLanguage,
-			PreRoll:             job.Options.PreRoll,
-			PostRoll:            job.Options.PostRoll,
-			MergeGap:            job.Options.MergeGap,
 			KeepTempFiles:       job.Options.KeepTempFiles,
 			LogDir:              job.Options.LogDir,
 		},
+		CutStyle:  job.CutStyle,
 		Analysis:  job.Analysis,
 		Segments:  job.Segments,
 		Version:   job.Version,
@@ -220,6 +217,7 @@ func snapshotJob(job *jobRecord) *jobSnapshot {
 }
 
 func (j *jobSnapshot) restore() *jobRecord {
+	cutStyle, cuts := resolveCutStyle(j.CutStyle)
 	return &jobRecord{
 		ID:       j.ID,
 		MediaID:  j.MediaID,
@@ -234,12 +232,11 @@ func (j *jobSnapshot) restore() *jobRecord {
 			RemoveFillerWords:   j.Options.RemoveFillerWords,
 			Language:            j.Options.Language,
 			DetectLanguage:      j.Options.DetectLanguage,
-			PreRoll:             j.Options.PreRoll,
-			PostRoll:            j.Options.PostRoll,
-			MergeGap:            j.Options.MergeGap,
+			Cuts:                &cuts,
 			KeepTempFiles:       j.Options.KeepTempFiles,
 			LogDir:              j.Options.LogDir,
 		},
+		CutStyle:  cutStyle,
 		Analysis:  j.Analysis,
 		Segments:  normalizeSegmentResponses(j.Segments),
 		Version:   j.Version,
@@ -455,13 +452,15 @@ func (s *Server) updateRenderProgress(jobID, status, phase string, progress floa
 	defer s.store.mu.Unlock()
 	job := s.store.jobs[jobID]
 	if status == "failed" {
-		job.Status = "failed"
+		// A failed render leaves the edit intact, so it can be fixed and rendered again.
+		job.Status = "awaiting_confirmation"
+		job.Phase = "analysis_complete"
+		job.Progress = 100
 	} else {
 		job.Status = "rendering"
+		job.Phase = phase
+		job.Progress = progress
 	}
-	job.Phase = phase
-	job.Progress = progress
-	job.Error = errorMessage
 	job.UpdatedAt = time.Now().UTC()
 	if job.Render != nil {
 		job.Render.Status = status

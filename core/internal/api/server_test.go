@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"romerramos/trimia/internal/transcription"
+	"romerramos/trimia/internal/trimia"
 )
 
 type stubTranscriber struct{}
@@ -389,5 +392,55 @@ func TestNormalizeSegmentResponsesDropsCoveredSegments(t *testing.T) {
 	}
 	if segments[0].ID != "seg_2" || segments[0].Start != 10 || segments[0].End != 13 {
 		t.Fatalf("segment = %#v, want seg_2 from 10 to 13", segments[0])
+	}
+}
+
+func TestSegmentsEndpointReturnsPiecesAndChangesCutStyle(t *testing.T) {
+	server, err := NewServer(Options{Transcriber: stubTranscriber{}, DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	segments := []segmentResponse{
+		{ID: "seg_1", Start: 1, End: 3, Included: true},
+		{ID: "seg_2", Start: 3.4, End: 6, Included: true},
+		{ID: "seg_3", Start: 8, End: 9, Included: false},
+	}
+	server.store.jobs["job_test"] = &jobRecord{
+		ID:       "job_test",
+		Status:   "awaiting_confirmation",
+		Version:  1,
+		Segments: segments,
+		Analysis: &analysisResponse{InputDurationSeconds: 10},
+	}
+	handler := server.Handler()
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/jobs/job_test/segments", nil))
+	var got segmentsResponse
+	if err := json.NewDecoder(recorder.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	// gentle keeps the 0.4 s pause, so both included segments form one piece.
+	if got.CutStyle != trimia.DefaultCutStyle || len(got.CutStyles) != len(trimia.CutStyles) || len(got.Pieces) != 1 {
+		t.Fatalf("segments response = %+v", got)
+	}
+
+	body, _ := json.Marshal(updateSegmentsRequest{BaseVersion: 1, Segments: segments, CutStyle: "tight"})
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPut, "/api/jobs/job_test/segments", bytes.NewReader(body)))
+	var updated updateSegmentsResponse
+	if err := json.NewDecoder(recorder.Body).Decode(&updated); err != nil {
+		t.Fatal(err)
+	}
+	// tight cuts the pause.
+	if updated.CutStyle != "tight" || len(updated.Pieces) != 2 || updated.Version != 2 {
+		t.Fatalf("update response = %+v", updated)
+	}
+
+	body, _ = json.Marshal(updateSegmentsRequest{BaseVersion: 2, Segments: segments, CutStyle: "wild"})
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPut, "/api/jobs/job_test/segments", bytes.NewReader(body)))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("unknown cut style status = %d, want 400", recorder.Code)
 	}
 }

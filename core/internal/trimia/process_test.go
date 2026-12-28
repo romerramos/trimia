@@ -105,7 +105,7 @@ func TestProcessOrchestratesTrimPipeline(t *testing.T) {
 		t.Fatalf("cut opts = %#v", mediaProcessor.cutOpts)
 	}
 
-	if mediaProcessor.cutOpts.PreRoll != defaultPreRoll || mediaProcessor.cutOpts.PostRoll != defaultPostRoll || mediaProcessor.cutOpts.MergeGap != defaultMergeGap {
+	if want := cutsOrDefault(nil); mediaProcessor.cutOpts.PreRoll != want.PreRoll || mediaProcessor.cutOpts.PostRoll != want.PostRoll || mediaProcessor.cutOpts.MergeGap != want.MergeGap || mediaProcessor.cutOpts.MinPiece != want.MinPiece {
 		t.Fatalf("expected default cut timing opts, got %#v", mediaProcessor.cutOpts)
 	}
 
@@ -266,9 +266,7 @@ func TestProcessUsesExplicitTimingOptions(t *testing.T) {
 		OutputPath:          outputPath,
 		Transcriber:         pipeline.transcriber,
 		TranscriberProvider: transcription.ProviderDeepgram,
-		PreRoll:             &preRoll,
-		PostRoll:            &postRoll,
-		MergeGap:            &mergeGap,
+		Cuts:                &CutSettings{PreRoll: preRoll, PostRoll: postRoll, MergeGap: mergeGap},
 	})
 	if err != nil {
 		t.Fatal(err)

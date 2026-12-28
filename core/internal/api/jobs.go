@@ -21,6 +21,14 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Options.CutStyle != "" {
+		if _, err := trimia.CutStyleSettings(req.Options.CutStyle); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error(), nil)
+			return
+		}
+	}
+	cutStyle, cuts := resolveCutStyle(req.Options.CutStyle)
+
 	media, ok := s.lookupMedia(req.MediaID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "media not found", nil)
@@ -42,10 +50,9 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 			RemoveFillerWords:   req.Options.RemoveFillerWords,
 			Language:            req.Options.Language,
 			DetectLanguage:      req.Options.DetectLanguage,
-			PreRoll:             req.Options.PreRoll,
-			PostRoll:            req.Options.PostRoll,
-			MergeGap:            req.Options.MergeGap,
+			Cuts:                &cuts,
 		},
+		CutStyle:  cutStyle,
 		Version:   0,
 		CreatedAt: now,
 		UpdatedAt: now,

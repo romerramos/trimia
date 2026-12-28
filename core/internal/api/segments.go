@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"romerramos/trimia/internal/trimia"
 	"sort"
 	"time"
 )
@@ -19,7 +20,15 @@ func (s *Server) handleSegments(w http.ResponseWriter, r *http.Request, jobID st
 			return
 		}
 		segments := normalizeSegmentResponses(job.Segments)
-		writeJSON(w, http.StatusOK, segmentsResponse{JobID: job.ID, Version: job.Version, Segments: segments, FillerWords: fillerWords(segments)})
+		writeJSON(w, http.StatusOK, segmentsResponse{
+			JobID:       job.ID,
+			Version:     job.Version,
+			Segments:    segments,
+			FillerWords: fillerWords(segments),
+			CutStyle:    job.cutStyleName(),
+			CutStyles:   trimia.CutStyles,
+			Pieces:      jobPieces(segments, job.cuts()),
+		})
 	case http.MethodPut:
 		var req updateSegmentsRequest
 		if err := decodeJSON(r, &req); err != nil {
@@ -41,7 +50,8 @@ func (s *Server) updateSegments(w http.ResponseWriter, jobID string, req updateS
 		writeError(w, http.StatusNotFound, "job not found", nil)
 		return
 	}
-	if job.Status != "awaiting_confirmation" {
+	// A rendered job can still be edited and rendered again.
+	if job.Status != "awaiting_confirmation" && job.Status != "completed" {
 		writeError(w, http.StatusConflict, "job is not awaiting confirmation", nil)
 		return
 	}
@@ -53,22 +63,33 @@ func (s *Server) updateSegments(w http.ResponseWriter, jobID string, req updateS
 		writeError(w, http.StatusBadRequest, "segments are required", nil)
 		return
 	}
+	if req.CutStyle != "" {
+		cuts, err := trimia.CutStyleSettings(req.CutStyle)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error(), nil)
+			return
+		}
+		job.CutStyle = req.CutStyle
+		job.Options.Cuts = &cuts
+	}
 
 	segments := normalizeSegmentResponses(req.Segments)
 	job.Segments = segments
 	job.Version++
+	job.Status = "awaiting_confirmation"
 	job.UpdatedAt = time.Now().UTC()
 	_ = s.store.saveLocked()
 
+	pieces := jobPieces(segments, job.cuts())
 	inputDuration := job.Analysis.InputDurationSeconds
-	estimatedOutput := estimateSegmentDuration(segments, job.Options.PreRoll, job.Options.PostRoll, job.Options.MergeGap)
+	estimatedOutput := piecesDuration(pieces)
 	estimatedRemoved := inputDuration - estimatedOutput
 	estimatedRemovedPercent := 0.0
 	if inputDuration > 0 {
 		estimatedRemovedPercent = estimatedRemoved / inputDuration * 100
 	}
 
-	resp := updateSegmentsResponse{JobID: job.ID, Version: job.Version, Status: job.Status}
+	resp := updateSegmentsResponse{JobID: job.ID, Version: job.Version, Status: job.Status, CutStyle: job.cutStyleName(), Pieces: pieces}
 	resp.Summary.IncludedSegments = countIncluded(segments)
 	resp.Summary.EstimatedOutputDurationSeconds = estimatedOutput
 	resp.Summary.EstimatedRemovedSeconds = estimatedRemoved

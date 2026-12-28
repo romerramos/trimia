@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, jobID st
 		writeError(w, http.StatusNotFound, "render output not found", nil)
 		return
 	}
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": job.Render.Result.Filename}))
 	http.ServeFile(w, r, job.Render.Result.path)
 }
 
@@ -63,7 +65,7 @@ func (s *Server) createRender(jobID string, req renderRequest) (*renderRecord, e
 	if !ok {
 		return nil, errors.New("job not found")
 	}
-	if job.Status != "awaiting_confirmation" {
+	if job.Status != "awaiting_confirmation" && job.Status != "completed" {
 		return nil, errors.New("job is not awaiting confirmation")
 	}
 	if req.SegmentVersion != job.Version {
@@ -105,18 +107,22 @@ func (s *Server) runRender(ctx context.Context, jobID string, req renderRequest)
 		renderSegments = append(renderSegments, responseToSegment(segment))
 	}
 
+	cuts := job.cuts()
 	result, err := trimia.Render(ctx, trimia.RenderOptions{
 		InputPath:  media.Path,
 		OutputPath: outputPath,
 		Segments:   renderSegments,
 		Overwrite:  req.Output.Overwrite,
+		Cuts:       &cuts,
 		Progress: func(phase string, percent float64) {
 			s.updateRenderProgress(jobID, "running", apiPhase(phase), percent, "")
 		},
-		RenderMode:  req.RenderOptions.RenderMode,
-		VideoPreset: req.RenderOptions.Preset,
-		VideoCRF:    req.RenderOptions.CRF,
-		AudioRate:   req.RenderOptions.AudioRate,
+		RenderMode:   req.RenderOptions.RenderMode,
+		VideoEncoder: req.RenderOptions.Encoder,
+		MaxHeight:    req.RenderOptions.MaxHeight,
+		VideoPreset:  req.RenderOptions.Preset,
+		VideoCRF:     req.RenderOptions.CRF,
+		AudioRate:    req.RenderOptions.AudioRate,
 	})
 	if err != nil {
 		s.updateRenderProgress(jobID, "failed", "failed", 100, err.Error())

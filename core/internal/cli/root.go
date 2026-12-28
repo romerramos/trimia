@@ -15,6 +15,7 @@ import (
 
 	"github.com/joho/godotenv"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 type options struct {
@@ -23,14 +24,15 @@ type options struct {
 	overwrite      bool
 	language       string
 	detectLanguage bool
-	preRoll        float64
-	postRoll       float64
-	mergeGap       float64
+	cutStyle       string
+	cuts           trimia.CutSettings
 	keepTempFiles  bool
 	logDir         string
 	renderMode     string
+	videoEncoder   string
 	videoPreset    string
 	videoCRF       int
+	maxHeight      int
 	audioRate      string
 }
 
@@ -56,6 +58,12 @@ func newRootCommand() *cobra.Command {
 				opts.inputPath = args[0]
 			}
 
+			cuts, err := resolveCuts(cmd.Flags(), opts.cutStyle)
+			if err != nil {
+				return err
+			}
+			opts.cuts = cuts
+
 			return run(cmd.Context(), opts)
 		},
 	}
@@ -65,14 +73,18 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.overwrite, "overwrite", true, "overwrite output file")
 	cmd.Flags().StringVar(&opts.language, "language", "", "transcription language code; empty enables language detection")
 	cmd.Flags().BoolVar(&opts.detectLanguage, "detect-language", true, "ask the transcriber to detect the spoken language")
-	cmd.Flags().Float64Var(&opts.preRoll, "pre-roll", 0.03, "seconds to keep before each speech segment")
-	cmd.Flags().Float64Var(&opts.postRoll, "post-roll", 0.06, "seconds to keep after each speech segment")
-	cmd.Flags().Float64Var(&opts.mergeGap, "merge-gap", 0.12, "merge speech segments separated by this many seconds")
+	cmd.Flags().StringVar(&opts.cutStyle, "cuts", trimia.DefaultCutStyle, "cut style: "+cutStylesHelp())
+	cmd.Flags().Float64("pre-roll", 0, "override the cut style: seconds kept before each speech segment")
+	cmd.Flags().Float64("post-roll", 0, "override the cut style: seconds kept after each speech segment")
+	cmd.Flags().Float64("merge-gap", 0, "override the cut style: keep pauses up to this many seconds (after pre/post-roll)")
+	cmd.Flags().Float64("min-piece", 0, "override the cut style: join kept pieces shorter than this many seconds to a neighbour")
 	cmd.Flags().BoolVar(&opts.keepTempFiles, "keep-temp-files", false, "keep intermediate extracted audio file")
 	cmd.Flags().StringVar(&opts.logDir, "log-dir", "", "directory for a timestamped run log; try tmp and tail -f the printed file")
 	cmd.Flags().StringVar(&opts.renderMode, "render-mode", "segments", "video render mode: segments or filter")
-	cmd.Flags().StringVar(&opts.videoPreset, "preset", "veryfast", "x264 preset for rendering; slower presets compress better but take longer")
-	cmd.Flags().IntVar(&opts.videoCRF, "crf", 18, "x264 CRF quality; lower is higher quality")
+	cmd.Flags().StringVar(&opts.videoEncoder, "encoder", "auto", "video encoder: auto (NVIDIA GPU when available, else CPU), nvenc or x264")
+	cmd.Flags().StringVar(&opts.videoPreset, "preset", "veryfast", "encoding speed preset (x264 names); slower presets compress better but take longer")
+	cmd.Flags().IntVar(&opts.videoCRF, "crf", 18, "video quality; lower is higher quality")
+	cmd.Flags().IntVar(&opts.maxHeight, "max-height", 0, "limit the output height in pixels, e.g. 1080; 0 keeps the input size")
 	cmd.Flags().StringVar(&opts.audioRate, "audio-rate", "320k", "output audio bitrate")
 	cmd.AddCommand(newConnectCommand())
 	cmd.AddCommand(newDisconnectCommand())
@@ -450,16 +462,16 @@ func run(ctx context.Context, opts options) error {
 		RemoveFillerWords:   true,
 		Language:            opts.language,
 		DetectLanguage:      opts.detectLanguage,
-		PreRoll:             &opts.preRoll,
-		PostRoll:            &opts.postRoll,
-		MergeGap:            &opts.mergeGap,
+		Cuts:                &opts.cuts,
 		Overwrite:           opts.overwrite,
 		KeepTempFiles:       opts.keepTempFiles,
 		LogDir:              opts.logDir,
 		Progress:            progress.Update,
 		RenderMode:          opts.renderMode,
+		VideoEncoder:        opts.videoEncoder,
 		VideoPreset:         opts.videoPreset,
 		VideoCRF:            opts.videoCRF,
+		MaxHeight:           opts.maxHeight,
 		AudioRate:           opts.audioRate,
 	})
 	progress.Done()
@@ -474,4 +486,35 @@ func run(ctx context.Context, opts options) error {
 	fmt.Printf("File: %s\n", result.OutputPath)
 
 	return nil
+}
+
+func cutStylesHelp() string {
+	parts := make([]string, 0, len(trimia.CutStyles))
+	for _, style := range trimia.CutStyles {
+		parts = append(parts, style.Name+" ("+style.Description+")")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// resolveCuts starts from the named style and applies any of the detailed
+// flags that were set.
+func resolveCuts(flags *pflag.FlagSet, style string) (trimia.CutSettings, error) {
+	cuts, err := trimia.CutStyleSettings(style)
+	if err != nil {
+		return cuts, err
+	}
+	overrides := map[string]*float64{
+		"pre-roll":  &cuts.PreRoll,
+		"post-roll": &cuts.PostRoll,
+		"merge-gap": &cuts.MergeGap,
+		"min-piece": &cuts.MinPiece,
+	}
+	for name, value := range overrides {
+		if flags.Changed(name) {
+			if *value, err = flags.GetFloat64(name); err != nil {
+				return cuts, err
+			}
+		}
+	}
+	return cuts, nil
 }

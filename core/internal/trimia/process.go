@@ -14,9 +14,6 @@ import (
 )
 
 const (
-	defaultPreRoll                   = 0.03
-	defaultPostRoll                  = 0.06
-	defaultMergeGap                  = 0.12
 	minimumSegmentDuration           = 0.05
 	minimumWordOverlap               = 0.05
 	minimumUncaptionedSpeechDuration = 0.25
@@ -35,17 +32,18 @@ type ProcessOptions struct {
 	Language       string
 	DetectLanguage bool
 
-	PreRoll  *float64
-	PostRoll *float64
-	MergeGap *float64
+	// Cuts defaults to the DefaultCutStyle settings.
+	Cuts *CutSettings
 
 	Overwrite     bool
 	KeepTempFiles bool
 	LogDir        string
 	Progress      ProgressFunc
 	RenderMode    string
+	VideoEncoder  string
 	VideoPreset   string
 	VideoCRF      int
+	MaxHeight     int
 	AudioRate     string
 }
 
@@ -73,9 +71,8 @@ type AnalyzeOptions struct {
 	Language       string
 	DetectLanguage bool
 
-	PreRoll  *float64
-	PostRoll *float64
-	MergeGap *float64
+	// Cuts defaults to the DefaultCutStyle settings.
+	Cuts *CutSettings
 
 	KeepTempFiles bool
 	LogDir        string
@@ -104,18 +101,19 @@ type RenderOptions struct {
 	OutputPath string
 	Segments   []Segment
 
-	PreRoll  *float64
-	PostRoll *float64
-	MergeGap *float64
+	// Cuts defaults to the DefaultCutStyle settings.
+	Cuts *CutSettings
 
 	Overwrite bool
 	LogDir    string
 	Progress  ProgressFunc
 
-	RenderMode  string
-	VideoPreset string
-	VideoCRF    int
-	AudioRate   string
+	RenderMode   string
+	VideoEncoder string
+	VideoPreset  string
+	VideoCRF     int
+	MaxHeight    int
+	AudioRate    string
 }
 
 type RenderResult struct {
@@ -223,9 +221,7 @@ func processToAnalyzeOptions(opts ProcessOptions) AnalyzeOptions {
 		RemoveFillerWords:   opts.RemoveFillerWords,
 		Language:            opts.Language,
 		DetectLanguage:      opts.DetectLanguage,
-		PreRoll:             opts.PreRoll,
-		PostRoll:            opts.PostRoll,
-		MergeGap:            opts.MergeGap,
+		Cuts:                opts.Cuts,
 		KeepTempFiles:       opts.KeepTempFiles,
 		LogDir:              opts.LogDir,
 		Progress:            opts.Progress,
@@ -234,19 +230,19 @@ func processToAnalyzeOptions(opts ProcessOptions) AnalyzeOptions {
 
 func processToRenderOptions(opts ProcessOptions, segments []Segment) RenderOptions {
 	return RenderOptions{
-		InputPath:   opts.InputPath,
-		OutputPath:  opts.OutputPath,
-		Segments:    segments,
-		PreRoll:     opts.PreRoll,
-		PostRoll:    opts.PostRoll,
-		MergeGap:    opts.MergeGap,
-		Overwrite:   opts.Overwrite,
-		LogDir:      opts.LogDir,
-		Progress:    opts.Progress,
-		RenderMode:  opts.RenderMode,
-		VideoPreset: opts.VideoPreset,
-		VideoCRF:    opts.VideoCRF,
-		AudioRate:   opts.AudioRate,
+		InputPath:    opts.InputPath,
+		OutputPath:   opts.OutputPath,
+		Segments:     segments,
+		Cuts:         opts.Cuts,
+		Overwrite:    opts.Overwrite,
+		LogDir:       opts.LogDir,
+		Progress:     opts.Progress,
+		RenderMode:   opts.RenderMode,
+		VideoEncoder: opts.VideoEncoder,
+		VideoPreset:  opts.VideoPreset,
+		VideoCRF:     opts.VideoCRF,
+		MaxHeight:    opts.MaxHeight,
+		AudioRate:    opts.AudioRate,
 	}
 }
 
@@ -262,14 +258,6 @@ func applyDefaults(opts ProcessOptions) ProcessOptions {
 	opts.DetectLanguage = opts.Language == ""
 
 	return opts
-}
-
-func valueOrDefault(value *float64, fallback float64) float64 {
-	if value == nil {
-		return fallback
-	}
-
-	return *value
 }
 
 func createTempAudioPath() (string, error) {
@@ -498,46 +486,15 @@ func includedSegments(segments []Segment) []Segment {
 	return included
 }
 
-func estimateOutputDuration(segments []Segment, preRoll, postRoll, mergeGap float64) float64 {
-	ffmpegSegments := toFFmpegSegments(segments)
-	if len(ffmpegSegments) == 0 {
+func estimateOutputDuration(segments []Segment, cuts CutSettings) float64 {
+	pieces, err := cuts.Pieces(segments)
+	if err != nil {
 		return 0
 	}
 
-	prepared := make([]ffmpeg.Segment, 0, len(ffmpegSegments))
-	for _, segment := range ffmpegSegments {
-		start := segment.Start - preRoll
-		if start < 0 {
-			start = 0
-		}
-		prepared = append(prepared, ffmpeg.Segment{Start: start, End: segment.End + postRoll})
-	}
-	sort.Slice(prepared, func(i, j int) bool {
-		return prepared[i].Start < prepared[j].Start
-	})
-
-	// This mirrors ffmpeg segment merging closely enough for UI estimates.
-	merged := make([]ffmpeg.Segment, 0, len(prepared))
-	for _, segment := range prepared {
-		if len(merged) == 0 {
-			merged = append(merged, segment)
-			continue
-		}
-
-		last := &merged[len(merged)-1]
-		if segment.Start <= last.End+mergeGap {
-			if segment.End > last.End {
-				last.End = segment.End
-			}
-			continue
-		}
-
-		merged = append(merged, segment)
-	}
-
 	duration := 0.0
-	for _, segment := range merged {
-		duration += segment.End - segment.Start
+	for _, piece := range pieces {
+		duration += piece.End - piece.Start
 	}
 
 	return duration

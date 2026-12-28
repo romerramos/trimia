@@ -1,18 +1,19 @@
 package api
 
+import "romerramos/trimia/internal/trimia"
+
 type createJobRequest struct {
 	MediaID string           `json:"mediaId"`
 	Options createJobOptions `json:"options"`
 }
 
 type createJobOptions struct {
-	RemoveSilence     bool     `json:"removeSilence"`
-	RemoveFillerWords bool     `json:"removeFillerWords"`
-	Language          string   `json:"language"`
-	DetectLanguage    bool     `json:"detectLanguage"`
-	PreRoll           *float64 `json:"preRoll"`
-	PostRoll          *float64 `json:"postRoll"`
-	MergeGap          *float64 `json:"mergeGap"`
+	RemoveSilence     bool   `json:"removeSilence"`
+	RemoveFillerWords bool   `json:"removeFillerWords"`
+	Language          string `json:"language"`
+	DetectLanguage    bool   `json:"detectLanguage"`
+	// CutStyle names one of trimia.CutStyles; empty uses the default.
+	CutStyle string `json:"cutStyle"`
 }
 
 type analysisResponse struct {
@@ -30,6 +31,16 @@ type segmentsResponse struct {
 	Version     int               `json:"version"`
 	Segments    []segmentResponse `json:"segments"`
 	FillerWords []wordResponse    `json:"fillerWords"`
+	CutStyle    string            `json:"cutStyle"`
+	CutStyles   []trimia.CutStyle `json:"cutStyles"`
+	// Pieces are the parts of the input the render keeps, after the cut
+	// style's padding and joining.
+	Pieces []pieceResponse `json:"pieces"`
+}
+
+type pieceResponse struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
 }
 
 type segmentResponse struct {
@@ -54,13 +65,17 @@ type wordResponse struct {
 type updateSegmentsRequest struct {
 	BaseVersion int               `json:"baseVersion"`
 	Segments    []segmentResponse `json:"segments"`
+	// CutStyle changes the job's cut style; empty keeps it.
+	CutStyle string `json:"cutStyle"`
 }
 
 type updateSegmentsResponse struct {
-	JobID   string `json:"jobId"`
-	Version int    `json:"version"`
-	Status  string `json:"status"`
-	Summary struct {
+	JobID    string          `json:"jobId"`
+	Version  int             `json:"version"`
+	Status   string          `json:"status"`
+	CutStyle string          `json:"cutStyle"`
+	Pieces   []pieceResponse `json:"pieces"`
+	Summary  struct {
 		IncludedSegments               int     `json:"includedSegments"`
 		EstimatedOutputDurationSeconds float64 `json:"estimatedOutputDurationSeconds"`
 		EstimatedRemovedSeconds        float64 `json:"estimatedRemovedSeconds"`
@@ -76,9 +91,13 @@ type renderRequest struct {
 	} `json:"output"`
 	RenderOptions struct {
 		RenderMode string `json:"renderMode"`
-		Preset     string `json:"preset"`
-		CRF        int    `json:"crf"`
-		AudioRate  string `json:"audioRate"`
+		// Encoder is auto (default), nvenc or x264.
+		Encoder string `json:"encoder"`
+		// MaxHeight limits the output height; 0 keeps the input size.
+		MaxHeight int    `json:"maxHeight"`
+		Preset    string `json:"preset"`
+		CRF       int    `json:"crf"`
+		AudioRate string `json:"audioRate"`
 	} `json:"renderOptions"`
 }
 
