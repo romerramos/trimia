@@ -36,7 +36,13 @@ type CutVideoOptions struct {
 	PreRoll    float64
 	PostRoll   float64
 	MergeGap   float64
-	VideoCodec string
+	// MinPiece joins a kept piece shorter than this to its nearer
+	// neighbour, so the video doesn't jump twice in quick succession.
+	MinPiece float64
+	// Encoder is EncoderAuto (the default), EncoderNVENC or EncoderX264.
+	Encoder string
+	// MaxHeight limits the output height in pixels; 0 keeps the input size.
+	MaxHeight  int
 	AudioCodec string
 	CRF        int
 	Preset     string
@@ -65,12 +71,16 @@ func CutVideo(ctx context.Context, opts CutVideoOptions) error {
 }
 
 func (*Client) CutVideo(ctx context.Context, opts CutVideoOptions) error {
-	segments, err := prepareSegments(opts.Segments, opts.PreRoll, opts.PostRoll, opts.MergeGap)
+	segments, err := PrepareSegments(opts.Segments, opts.PreRoll, opts.PostRoll, opts.MergeGap, opts.MinPiece)
 	if err != nil {
 		return err
 	}
 
 	if err := validateCutVideoOptions(opts); err != nil {
+		return err
+	}
+
+	if opts.Encoder, err = resolveEncoder(opts.Encoder); err != nil {
 		return err
 	}
 
@@ -82,7 +92,7 @@ func (*Client) CutVideo(ctx context.Context, opts CutVideoOptions) error {
 		return fmt.Errorf("unsupported render mode %q", opts.RenderMode)
 	}
 
-	filterScript := buildConcatFilterScript(segments)
+	filterScript := buildConcatFilterScript(segments, opts.MaxHeight)
 	filterFile, err := os.CreateTemp("", "trimia-ffmpeg-filter-*.txt")
 	if err != nil {
 		return fmt.Errorf("create filter script: %w", err)
@@ -229,7 +239,9 @@ func validateCutVideoOptions(opts CutVideoOptions) error {
 	return nil
 }
 
-func prepareSegments(segments []Segment, preRoll, postRoll, mergeGap float64) ([]Segment, error) {
+// PrepareSegments pads the speech segments and merges them into the pieces
+// that are kept in the output.
+func PrepareSegments(segments []Segment, preRoll, postRoll, mergeGap, minPiece float64) ([]Segment, error) {
 	if len(segments) == 0 {
 		return nil, errors.New("at least one segment is required")
 	}
@@ -271,10 +283,45 @@ func prepareSegments(segments []Segment, preRoll, postRoll, mergeGap float64) ([
 		merged = append(merged, segment)
 	}
 
-	return merged, nil
+	return joinShortPieces(merged, minPiece), nil
 }
 
-func buildConcatFilterScript(segments []Segment) string {
+// Joining a short piece across a pause longer than this would add dead air,
+// so such pauses stay cut.
+const maxJoinGap = 1.0
+
+func joinShortPieces(pieces []Segment, minPiece float64) []Segment {
+	for joined := true; joined && minPiece > 0; {
+		joined = false
+		for i := range pieces {
+			if pieces[i].End-pieces[i].Start >= minPiece {
+				continue
+			}
+			gapBefore, gapAfter := math.Inf(1), math.Inf(1)
+			if i > 0 {
+				gapBefore = pieces[i].Start - pieces[i-1].End
+			}
+			if i < len(pieces)-1 {
+				gapAfter = pieces[i+1].Start - pieces[i].End
+			}
+			if math.Min(gapBefore, gapAfter) > maxJoinGap {
+				continue
+			}
+			if gapBefore <= gapAfter {
+				pieces[i-1].End = pieces[i].End
+				pieces = append(pieces[:i], pieces[i+1:]...)
+			} else {
+				pieces[i].End = pieces[i+1].End
+				pieces = append(pieces[:i+1], pieces[i+2:]...)
+			}
+			joined = true
+			break
+		}
+	}
+	return pieces
+}
+
+func buildConcatFilterScript(segments []Segment, maxHeight int) string {
 	var builder strings.Builder
 	for i, segment := range segments {
 		builder.WriteString(fmt.Sprintf(
@@ -295,7 +342,11 @@ func buildConcatFilterScript(segments []Segment) string {
 		builder.WriteString(fmt.Sprintf("[v%d][a%d]", i, i))
 	}
 
-	builder.WriteString(fmt.Sprintf("concat=n=%d:v=1:a=1[outv][outa]\n", len(segments)))
+	if scale := scaleFilter(maxHeight); scale != "" {
+		builder.WriteString(fmt.Sprintf("concat=n=%d:v=1:a=1[catv][outa];\n[catv]%s[outv]\n", len(segments), scale))
+	} else {
+		builder.WriteString(fmt.Sprintf("concat=n=%d:v=1:a=1[outv][outa]\n", len(segments)))
+	}
 	return builder.String()
 }
 
@@ -313,16 +364,17 @@ func cutVideoSegments(ctx context.Context, opts CutVideoOptions, segments []Segm
 
 	totalDuration := totalSegmentDuration(segments)
 	completedDuration := 0.0
-	segmentPaths := make([]string, 0, len(segments))
-	for i, segment := range segments {
-		segmentPath := filepath.Join(tempDir, fmt.Sprintf("segment-%06d.mp4", i))
-		segmentPaths = append(segmentPaths, segmentPath)
+	chunks := groupSegments(segments)
+	chunkPaths := make([]string, 0, len(chunks))
+	for i, chunk := range chunks {
+		chunkPath := filepath.Join(tempDir, fmt.Sprintf("chunk-%06d.mp4", i))
+		chunkPaths = append(chunkPaths, chunkPath)
+		chunkDuration := totalSegmentDuration(chunk)
 
 		progress := ProgressFunc(nil)
 		if opts.Progress != nil && totalDuration > 0 {
 			progress = func(percent float64) {
-				segmentDuration := segment.End - segment.Start
-				overall := (completedDuration + segmentDuration*percent/100) / totalDuration * 100
+				overall := (completedDuration + chunkDuration*percent/100) / totalDuration * 100
 				if overall > 99.9 {
 					overall = 99.9
 				}
@@ -330,15 +382,15 @@ func cutVideoSegments(ctx context.Context, opts CutVideoOptions, segments []Segm
 			}
 		}
 
-		cmd := exec.CommandContext(ctx, ffmpegPath, segmentArgs(opts, segment, segmentPath)...)
-		if err := runWithProgress(cmd, opts.LogWriter, progress, segment.End-segment.Start); err != nil {
-			return fmt.Errorf("encode segment %d/%d: %w", i+1, len(segments), err)
+		cmd := exec.CommandContext(ctx, ffmpegPath, chunkArgs(opts, chunk, chunkPath)...)
+		if err := runWithProgress(cmd, opts.LogWriter, progress, chunkDuration); err != nil {
+			return fmt.Errorf("encode part %d/%d: %w", i+1, len(chunks), err)
 		}
-		completedDuration += segment.End - segment.Start
+		completedDuration += chunkDuration
 	}
 
 	listPath := filepath.Join(tempDir, "concat.txt")
-	if err := writeConcatList(listPath, segmentPaths); err != nil {
+	if err := writeConcatList(listPath, chunkPaths); err != nil {
 		return err
 	}
 
@@ -394,10 +446,10 @@ func cutVideoArgs(opts CutVideoOptions, filterPath string) []string {
 		"-filter_complex_script", filterPath,
 		"-map", "[outv]",
 		"-map", "[outa]",
-		"-c:v", settings.videoCodec,
-		"-preset", settings.preset,
-		"-crf", fmt.Sprintf("%d", settings.crf),
-		"-pix_fmt", "yuv420p",
+	)
+	args = append(args, videoEncodeArgs(settings)...)
+	args = append(
+		args,
 		"-c:a", settings.audioCodec,
 		"-b:a", settings.audioRate,
 		"-movflags", "+faststart",
@@ -408,7 +460,7 @@ func cutVideoArgs(opts CutVideoOptions, filterPath string) []string {
 }
 
 type encodingSettings struct {
-	videoCodec string
+	encoder    string
 	audioCodec string
 	crf        int
 	preset     string
@@ -416,11 +468,6 @@ type encodingSettings struct {
 }
 
 func cutSettings(opts CutVideoOptions) encodingSettings {
-	videoCodec := opts.VideoCodec
-	if videoCodec == "" {
-		videoCodec = defaultVideoCodec
-	}
-
 	audioCodec := opts.AudioCodec
 	if audioCodec == "" {
 		audioCodec = defaultAudioCodec
@@ -442,7 +489,7 @@ func cutSettings(opts CutVideoOptions) encodingSettings {
 	}
 
 	return encodingSettings{
-		videoCodec: videoCodec,
+		encoder:    opts.Encoder,
 		audioCodec: audioCodec,
 		crf:        crf,
 		preset:     preset,
@@ -450,30 +497,84 @@ func cutSettings(opts CutVideoOptions) encodingSettings {
 	}
 }
 
-func segmentArgs(opts CutVideoOptions, segment Segment, outputPath string) []string {
+// Segments are rendered in chunks: one ffmpeg run per chunk seeks once, decodes
+// straight through it and keeps only the frames inside its segments. Seeking
+// to every segment would decode the frames from the previous keyframe each
+// time, which dominates the render time of long videos with many cuts.
+const (
+	// ffmpeg rejects select expressions much longer than this.
+	maxSegmentsPerChunk = 50
+	// Decoding through a longer gap costs more than seeking over it.
+	maxChunkGap = 10.0
+)
+
+func groupSegments(segments []Segment) [][]Segment {
+	var chunks [][]Segment
+	for i, segment := range segments {
+		if i == 0 || len(chunks[len(chunks)-1]) == maxSegmentsPerChunk || segment.Start-segments[i-1].End > maxChunkGap {
+			chunks = append(chunks, nil)
+		}
+		chunks[len(chunks)-1] = append(chunks[len(chunks)-1], segment)
+	}
+	return chunks
+}
+
+// chunkFilter keeps the chunk's segments, with times relative to its first
+// segment. Video frames are selected and shifted back over the removed gaps;
+// audio is trimmed per segment, so its length is exact.
+func chunkFilter(chunk []Segment, maxHeight int) string {
+	origin := chunk[0].Start
+	var selectExpr, shiftExpr, audio, audioLabels strings.Builder
+	previousEnd := origin
+	for i, segment := range chunk {
+		start, end := segment.Start-origin, segment.End-origin
+		if i > 0 {
+			selectExpr.WriteString("+")
+			shiftExpr.WriteString("+")
+		}
+		fmt.Fprintf(&selectExpr, "gte(t,%.6f)*lt(t,%.6f)", start, end)
+		fmt.Fprintf(&shiftExpr, "%.6f*gte(T,%.6f)", segment.Start-previousEnd, start)
+		fmt.Fprintf(&audio, "[0:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,%s[a%d];", start, end, fadeFilter(end-start), i)
+		fmt.Fprintf(&audioLabels, "[a%d]", i)
+		previousEnd = segment.End
+	}
+
+	video := fmt.Sprintf("[0:v]select='%s',setpts='PTS-STARTPTS-(%s)/TB'", selectExpr.String(), shiftExpr.String())
+	if scale := scaleFilter(maxHeight); scale != "" {
+		video += "," + scale
+	}
+	return fmt.Sprintf("%s[outv];%s%sconcat=n=%d:v=0:a=1[outa]", video, audio.String(), audioLabels.String(), len(chunk))
+}
+
+// cutFade fades the audio in and out at every cut, so the joins don't click.
+const cutFade = 0.015
+
+func fadeFilter(duration float64) string {
+	return fmt.Sprintf("afade=t=in:d=%.3f,afade=t=out:st=%.6f:d=%.3f", cutFade, duration-cutFade, cutFade)
+}
+
+func chunkArgs(opts CutVideoOptions, chunk []Segment, outputPath string) []string {
 	settings := cutSettings(opts)
-	duration := segment.End - segment.Start
+	start, end := chunk[0].Start, chunk[len(chunk)-1].End
 	args := []string{
 		"-hide_banner",
 		"-nostdin",
 		"-progress", "pipe:1",
 		"-stats",
 		"-y",
-		"-ss", fmt.Sprintf("%.6f", segment.Start),
+		"-ss", fmt.Sprintf("%.6f", start),
+		"-t", fmt.Sprintf("%.6f", end-start),
 		"-i", opts.InputPath,
-		"-t", fmt.Sprintf("%.6f", duration),
-		"-map", "0:v:0",
-		"-map", "0:a:0",
-		"-c:v", settings.videoCodec,
-		"-preset", settings.preset,
-		"-crf", fmt.Sprintf("%d", settings.crf),
-		"-pix_fmt", "yuv420p",
+		"-filter_complex", chunkFilter(chunk, opts.MaxHeight),
+		"-map", "[outv]",
+		"-map", "[outa]",
+	}
+	args = append(args, videoEncodeArgs(settings)...)
+	return append(args,
 		"-c:a", settings.audioCodec,
 		"-b:a", settings.audioRate,
 		outputPath,
-	}
-
-	return args
+	)
 }
 
 func previewProxyArgs(opts PreviewProxyOptions) []string {
