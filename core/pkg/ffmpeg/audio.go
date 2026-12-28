@@ -13,9 +13,11 @@ import (
 	"strings"
 )
 
+// Pauses between words are often only 0.15-0.3 s; shorter detections would
+// count the gaps inside words as silence.
 const (
-	defaultSilenceNoiseDB         = -45
-	defaultMinimumSilenceDuration = 0.45
+	defaultSilenceNoiseDB         = -40
+	defaultMinimumSilenceDuration = 0.15
 )
 
 var (
@@ -79,10 +81,6 @@ func (*Client) ExtractAudio(ctx context.Context, opts ExtractAudioOptions) error
 	}
 
 	return nil
-}
-
-func DetectSilence(ctx context.Context, opts DetectSilenceOptions) ([]SilenceRange, error) {
-	return NewClient().DetectSilence(ctx, opts)
 }
 
 func (*Client) DetectSilence(ctx context.Context, opts DetectSilenceOptions) ([]SilenceRange, error) {

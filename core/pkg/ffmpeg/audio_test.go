@@ -89,7 +89,7 @@ func TestDetectSilenceArgs(t *testing.T) {
 		"-hide_banner",
 		"-nostdin",
 		"-i", audioPath,
-		"-af", "silencedetect=noise=-45dB:d=0.450",
+		"-af", "silencedetect=noise=-40dB:d=0.150",
 		"-f", "null",
 		"-",
 	}
