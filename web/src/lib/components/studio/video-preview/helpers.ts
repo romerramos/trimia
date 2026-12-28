@@ -26,17 +26,13 @@ export function nextPlaybackTick(
 	currentTime: number
 ) {
 	const range = ranges[activeIndex];
-	if (!range) {
-		return { action: 'stop' as const };
-	}
-
-	if (currentTime < range.end) {
+	if (range && currentTime < range.end) {
 		return { action: 'continue' as const };
 	}
 
 	const next = ranges[activeIndex + 1];
-	if (!next) {
-		return { action: 'finish' as const, time: range.end };
+	if (!range || !next) {
+		return { action: 'stop' as const };
 	}
 
 	return { action: 'next' as const, index: activeIndex + 1, time: next.start };

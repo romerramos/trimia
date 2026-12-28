@@ -15,19 +15,19 @@
 	import * as videoSegments from '$lib/concepts/video/segments';
 	import * as transcription from '$lib/concepts/video/transcription';
 	import { tick } from 'svelte';
-	import type { SubmitFunction } from '@sveltejs/kit';
+	import type { ActionResult, SubmitFunction } from '@sveltejs/kit';
 	import type { PageServerData } from './$types';
 
 	let { data }: { data: PageServerData } = $props();
 	let player = $state<HTMLVideoElement>();
 	let playingPreview = $state(false);
 	let activePreviewIndex = $state(-1);
-	let previewFrame = $state<number>();
+	let previewFrame: number | undefined;
 	let currentSourceTime = $state(0);
 	let localSegments = $state<videoSegments.Segment[]>([]);
 	let segmentVersion = $state(-1);
-	let loadedSegmentVersion = $state(-1);
 	let actionError = $state('');
+	let saving = $state(false);
 	let savingSegmentId = $state('');
 	let editedSegmentIds = $state<string[]>([]);
 	let transcribeElapsedSeconds = $state(0);
@@ -35,11 +35,6 @@
 	let pendingBaseVersion = $state(0);
 	let pendingSegments = $state<videoSegments.Segment[]>([]);
 	let pendingCutStyle = $state('');
-	let previousSegments = $state<videoSegments.Segment[]>([]);
-	let previousVersion = $state(0);
-	let previousEditedSegmentIds = $state<string[]>([]);
-	let previousPieces = $state<videoSegments.PreviewRange[]>([]);
-	let previousCutStyle = $state('');
 	// Pieces are the parts of the input the render keeps, computed by the core
 	// from the segments and the cut style.
 	let pieces = $state<videoSegments.PreviewRange[]>([]);
@@ -56,49 +51,33 @@
 	const rendering = $derived(isRendering(data.job));
 	const indeterminate = $derived(isIndeterminate(data.job));
 	const timelineItems = $derived(itemsFromSegments(localSegments, duration, editedSegmentIds));
-	const previewRanges = $derived(pieces);
+	const waitingForWaveform = $derived(
+		ready && !data.waveform && data.media.waveformStatus === 'generating'
+	);
+	const polling = $derived(processing || rendering || waitingForWaveform);
 	const trimmedDuration = $derived(videoSegments.previewDuration(pieces));
 	const removedDuration = $derived(Math.max(0, duration - trimmedDuration));
 	const transcriptWords = $derived(wordsFromSegments(localSegments));
 	const currentActiveWordId = $derived(activeWordId(transcriptWords, currentSourceTime));
 
 	$effect.pre(() => {
+		// Polling can return data from before the latest save; that is ignored.
 		const version = data.segments?.version ?? 0;
-		if (version !== loadedSegmentVersion) {
+		if (version > segmentVersion) {
 			localSegments = data.segments?.segments ?? [];
 			pieces = data.segments?.pieces ?? [];
 			cutStyle = data.segments?.cutStyle ?? '';
 			segmentVersion = version;
-			loadedSegmentVersion = version;
 		}
 	});
 
 	$effect(() => {
-		if (!processing && !rendering) {
+		if (!polling) {
 			return;
 		}
 
-		const interval = window.setInterval(() => {
-			void invalidateAll();
-		}, 2500);
-
-		return () => {
-			window.clearInterval(interval);
-		};
-	});
-
-	$effect(() => {
-		if (!ready || data.waveform || data.media.waveformStatus !== 'generating') {
-			return;
-		}
-
-		const interval = window.setInterval(() => {
-			void invalidateAll();
-		}, 2500);
-
-		return () => {
-			window.clearInterval(interval);
-		};
+		const interval = window.setInterval(() => void invalidateAll(), 2500);
+		return () => window.clearInterval(interval);
 	});
 
 	$effect(() => {
@@ -120,77 +99,79 @@
 	});
 
 	const seekToSourceTime = (time: number) => {
-		if (!player) {
-			return;
-		}
-
 		pausePreview();
-		player.currentTime = time;
+		setSourceTime(time);
+	};
+
+	const setSourceTime = (time: number) => {
+		if (player) {
+			player.currentTime = time;
+		}
 		currentSourceTime = time;
 	};
 
+	const failureMessage = (result: ActionResult, fallback: string) =>
+		result.type === 'failure' && result.data?.message ? String(result.data.message) : fallback;
+
 	const enhanceSaveSegments: SubmitFunction = () => {
 		return async ({ result }) => {
-			if (result.type === 'success') {
-				const saved = result.data as
-					| { version: number; cutStyle: string; pieces: videoSegments.PreviewRange[] }
-					| undefined;
-				if (saved) {
-					segmentVersion = saved.version;
-					cutStyle = saved.cutStyle;
-					pieces = saved.pieces;
-				}
+			if (result.type === 'success' && result.data) {
+				segmentVersion = result.data.version;
+				cutStyle = result.data.cutStyle;
+				pieces = result.data.pieces;
 			} else {
-				localSegments = previousSegments;
-				segmentVersion = previousVersion;
-				editedSegmentIds = previousEditedSegmentIds;
-				pieces = previousPieces;
-				cutStyle = previousCutStyle;
-				actionError =
-					result.type === 'failure' && result.data && 'message' in result.data
-						? String(result.data.message)
-						: 'Could not save segment changes.';
+				if (segmentVersion === pendingBaseVersion) {
+					undoEdit();
+				}
+				actionError = failureMessage(result, 'Could not save segment changes.');
+				// The job may have changed elsewhere, so load its current version.
+				await invalidateAll();
 			}
 
+			saving = false;
 			savingSegmentId = '';
 		};
 	};
 
+	// Puts back what the edit being saved changed.
+	let undoEdit = () => {};
+
 	const saveSegments = (
 		nextSegments: videoSegments.Segment[],
-		savingId = '',
-		markEditedId = savingId,
-		nextCutStyle = ''
+		{ editedId = '', nextCutStyle = '' }: { editedId?: string; nextCutStyle?: string }
 	) => {
+		// Each save builds on the version the previous one returns.
+		if (saving) {
+			return;
+		}
 		if (rendering) {
 			actionError = 'Wait for the render to finish before editing.';
 			return;
 		}
 
-		previousSegments = localSegments;
-		previousVersion = segmentVersion;
-		previousEditedSegmentIds = editedSegmentIds;
-		previousPieces = pieces;
-		previousCutStyle = cutStyle;
-		actionError = '';
-		savingSegmentId = savingId;
+		const previous = { localSegments, editedSegmentIds, cutStyle };
+		undoEdit = () => ({ localSegments, editedSegmentIds, cutStyle } = previous);
+
 		pausePreview();
+		actionError = '';
+		saving = true;
+		savingSegmentId = editedId;
 		pendingBaseVersion = segmentVersion;
 		pendingSegments = nextSegments;
 		pendingCutStyle = nextCutStyle;
 		localSegments = nextSegments;
-		if (nextCutStyle) {
-			cutStyle = nextCutStyle;
-		}
-		if (markEditedId && !editedSegmentIds.includes(markEditedId)) {
-			editedSegmentIds = [...editedSegmentIds, markEditedId];
+		cutStyle = nextCutStyle || cutStyle;
+		if (editedId && !editedSegmentIds.includes(editedId)) {
+			editedSegmentIds = [...editedSegmentIds, editedId];
 		}
 
 		void tick().then(() => saveSegmentsForm?.requestSubmit());
 	};
 
 	const toggleSegmentIncluded = (segmentId: string, included: boolean) => {
-		saveSegments(videoSegments.toggleIncluded(localSegments, segmentId, included), segmentId);
+		saveSegments(videoSegments.toggleIncluded(localSegments, segmentId, included), {
+			editedId: segmentId
+		});
 	};
 
 	const addGapToCut = (item: TimelineItem) => {
@@ -199,21 +180,20 @@
 		}
 
 		const manualSegment = videoSegments.createManual({ start: item.start, end: item.end });
-		saveSegments(videoSegments.insert(localSegments, manualSegment), manualSegment.id);
+		saveSegments(videoSegments.insert(localSegments, manualSegment), {
+			editedId: manualSegment.id
+		});
 	};
 
 	const changeCutStyle = (name: string) => {
-		saveSegments(localSegments, '', '', name);
+		saveSegments(localSegments, { nextCutStyle: name });
 	};
 
 	const enhanceRender: SubmitFunction = () => {
 		actionError = '';
 		return async ({ result }) => {
-			if (result.type === 'failure') {
-				actionError =
-					result.data && 'message' in result.data
-						? String(result.data.message)
-						: 'Could not start the render.';
+			if (result.type !== 'success') {
+				actionError = failureMessage(result, 'Could not start the render.');
 			}
 			await invalidateAll();
 		};
@@ -235,17 +215,22 @@
 	};
 
 	const playPreview = async () => {
-		if (!player || previewRanges.length === 0) {
+		if (!player || pieces.length === 0) {
 			return;
 		}
 
-		const start = playbackStart(previewRanges, player.currentTime);
+		const start = playbackStart(pieces, player.currentTime);
 		activePreviewIndex = start.index;
-		player.currentTime = start.time;
-		currentSourceTime = start.time;
+		setSourceTime(start.time);
 
 		playingPreview = true;
-		await player.play();
+		try {
+			await player.play();
+		} catch {
+			// Pausing before playback starts, or a video that can't play, rejects.
+			playingPreview = false;
+			return;
+		}
 		previewFrame = window.requestAnimationFrame(tickPreview);
 	};
 
@@ -262,10 +247,9 @@
 	const stopPreview = () => {
 		pausePreview();
 		activePreviewIndex = -1;
-		const time = stopTime(previewRanges);
-		if (player && time !== undefined) {
-			player.currentTime = time;
-			currentSourceTime = time;
+		const time = stopTime(pieces);
+		if (time !== undefined) {
+			setSourceTime(time);
 		}
 	};
 
@@ -275,35 +259,19 @@
 		}
 
 		currentSourceTime = player.currentTime;
-		const tick = nextPlaybackTick(previewRanges, activePreviewIndex, player.currentTime);
+		const tick = nextPlaybackTick(pieces, activePreviewIndex, player.currentTime);
 		if (tick.action === 'stop') {
-			stopPreview();
-			return;
-		}
-
-		if (tick.action === 'finish') {
-			player.currentTime = tick.time;
-			currentSourceTime = tick.time;
 			stopPreview();
 			return;
 		}
 
 		if (tick.action === 'next') {
 			activePreviewIndex = tick.index;
-			player.currentTime = tick.time;
-			currentSourceTime = tick.time;
+			setSourceTime(tick.time);
 		}
 
 		previewFrame = window.requestAnimationFrame(tickPreview);
 	};
-
-	function setPlayerSourceTime(time: number) {
-		pausePreview();
-		if (player) {
-			player.currentTime = time;
-		}
-		currentSourceTime = time;
-	}
 </script>
 
 <svelte:head>
@@ -366,7 +334,8 @@
 				{cutStyle}
 				render={data.job.render}
 				{rendering}
-				disabled={pieces.length === 0 || savingSegmentId !== '' || segmentVersion < 0}
+				{saving}
+				disabled={pieces.length === 0 || saving || segmentVersion < 0}
 				downloadUrl={data.downloadUrl}
 				onCutStyleChange={changeCutStyle}
 				onRender={startRender}
@@ -384,7 +353,7 @@
 				bind:player
 				sourceUrl={data.sourceUrl}
 				{ready}
-				disabled={previewRanges.length === 0}
+				disabled={pieces.length === 0}
 				playing={playingPreview}
 				{currentSourceTime}
 				{duration}
@@ -404,17 +373,18 @@
 		<studio.Timeline
 			items={timelineItems}
 			waveform={data.waveform}
-			{previewRanges}
+			previewRanges={pieces}
 			{duration}
 			{trimmedDuration}
 			{removedDuration}
 			{currentSourceTime}
 			{playingPreview}
+			{saving}
 			{savingSegmentId}
 			onSeek={seekToSourceTime}
 			onAddGap={addGapToCut}
 			onToggleSegment={toggleSegmentIncluded}
-			onDragTime={setPlayerSourceTime}
+			onDragTime={seekToSourceTime}
 			onRefresh={() => void invalidateAll()}
 		/>
 	</section>

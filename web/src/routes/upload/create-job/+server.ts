@@ -1,5 +1,6 @@
 import { json } from '@sveltejs/kit';
 import * as core from '$lib/concepts/core';
+import * as http from '$lib/concepts/http';
 import { recordJobOwner } from '$lib/server/jobs';
 import type { RequestHandler } from './$types';
 
@@ -19,8 +20,8 @@ export const POST: RequestHandler = async (event) => {
 		return json({ jobId: job.jobId });
 	} catch (error) {
 		return json(
-			{ message: error instanceof Error ? error.message : 'Could not create job.' },
-			{ status: 500 }
+			{ message: http.errorMessage(error, 'Could not create job.') },
+			{ status: http.errorStatus(error) }
 		);
 	}
 };

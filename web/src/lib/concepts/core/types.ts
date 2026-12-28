@@ -58,18 +58,7 @@ export type CutStyle = {
 	description: string;
 };
 
-export type JobSummary = Pick<
-	Job,
-	| 'jobId'
-	| 'mediaId'
-	| 'status'
-	| 'phase'
-	| 'progress'
-	| 'analysis'
-	| 'error'
-	| 'createdAt'
-	| 'updatedAt'
-> & {
+export type JobSummary = Job & {
 	filename?: string;
 	media?: Media;
 };

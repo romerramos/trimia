@@ -10,6 +10,7 @@
 		cutStyle,
 		render,
 		rendering,
+		saving,
 		disabled,
 		downloadUrl,
 		onCutStyleChange,
@@ -19,6 +20,7 @@
 		cutStyle: string;
 		render?: core.Render;
 		rendering: boolean;
+		saving: boolean;
 		disabled: boolean;
 		downloadUrl: string;
 		onCutStyleChange: (name: string) => void;
@@ -40,7 +42,7 @@
 				<select
 					class={selectClass}
 					value={cutStyle}
-					disabled={rendering || cutStyles.length === 0}
+					disabled={rendering || saving || cutStyles.length === 0}
 					onchange={(event) => onCutStyleChange(event.currentTarget.value)}
 				>
 					{#each cutStyles as style (style.name)}

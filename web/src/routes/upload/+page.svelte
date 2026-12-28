@@ -7,8 +7,9 @@
 	import { Label } from '$lib/components/ui/label/index.js';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { formatTime } from '$lib/components/studio/helpers';
 	import type * as core from '$lib/concepts/core';
-	import { onMount } from 'svelte';
+	import * as http from '$lib/concepts/http';
 	import type { PageServerData } from './$types';
 
 	let { data }: { data: PageServerData } = $props();
@@ -20,11 +21,6 @@
 	let uploadStatus = $state('');
 	let createProxy = $state(false);
 	let media = $state<core.Media>();
-	let browserFetch: typeof fetch;
-
-	onMount(() => {
-		browserFetch = window.fetch.bind(window);
-	});
 
 	const formatBytes = (bytes: number) => {
 		const units = ['B', 'KB', 'MB', 'GB'];
@@ -37,12 +33,6 @@
 		}
 
 		return `${size.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
-	};
-
-	const formatDuration = (seconds: number) => {
-		const minutes = Math.floor(seconds / 60);
-		const remainingSeconds = Math.round(seconds % 60);
-		return `${minutes}:${remainingSeconds.toString().padStart(2, '0')}`;
 	};
 
 	const formatDate = (value: string) =>
@@ -88,7 +78,7 @@
 			await goto(resolve('/studio/[jobId]', { jobId: job.jobId }));
 		} catch (uploadError) {
 			error = 'Upload failed.';
-			detail = uploadError instanceof Error ? uploadError.message : 'Unknown upload error';
+			detail = http.errorMessage(uploadError, 'Unknown upload error');
 		} finally {
 			uploading = false;
 		}
@@ -118,7 +108,9 @@
 					return;
 				}
 
-				reject(new Error(request.responseText || `Trimia returned ${request.status}`));
+				reject(
+					new Error(http.errorDetail(request.responseText) || `Trimia returned ${request.status}`)
+				);
 			};
 			request.onerror = () => reject(new Error('Could not reach the Trimia server.'));
 			request.send(body);
@@ -150,7 +142,7 @@
 	};
 
 	const createJob = async (mediaId: string) => {
-		const response = await browserFetch('/upload/create-job', {
+		const response = await fetch('/upload/create-job', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ mediaId })
@@ -169,12 +161,8 @@
 	};
 
 	const fetchMedia = async (mediaUrl: string, mediaId: string) => {
-		const response = await browserFetch(`${mediaUrl.replace(/\/$/, '')}/${mediaId}`);
-		if (!response.ok) {
-			throw new Error((await response.text()) || `Trimia returned ${response.status}`);
-		}
-
-		return (await response.json()) as core.Media;
+		const response = await fetch(`${mediaUrl.replace(/\/$/, '')}/${mediaId}`);
+		return http.parseJsonResponse<core.Media>(response, 'load the upload');
 	};
 </script>
 
@@ -230,9 +218,9 @@
 									</div>
 								</div>
 								<div class="mt-4 grid gap-2 text-sm text-muted-foreground sm:grid-cols-3">
-									<p>Original {formatDuration(job.media?.durationSeconds ?? 0)}</p>
-									<p>Trimmed {formatDuration(job.analysis?.estimatedOutputDurationSeconds ?? 0)}</p>
-									<p>Removed {formatDuration(job.analysis?.estimatedRemovedSeconds ?? 0)}</p>
+									<p>Original {formatTime(job.media?.durationSeconds ?? 0)}</p>
+									<p>Trimmed {formatTime(job.analysis?.estimatedOutputDurationSeconds ?? 0)}</p>
+									<p>Removed {formatTime(job.analysis?.estimatedRemovedSeconds ?? 0)}</p>
 								</div>
 								{#if job.error}
 									<p class="mt-3 text-sm text-destructive">{job.error}</p>
@@ -307,7 +295,7 @@
 						<AlertDescription>
 							<span class="block">{media.filename}</span>
 							<span class="block text-sm text-muted-foreground">
-								Media ID {media.mediaId} · {formatDuration(media.durationSeconds)} · {formatBytes(
+								Media ID {media.mediaId} · {formatTime(media.durationSeconds)} · {formatBytes(
 									media.sizeBytes
 								)}
 							</span>
