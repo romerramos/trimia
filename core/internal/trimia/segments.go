@@ -13,6 +13,9 @@ const (
 	minimumSegmentDuration           = 0.05
 	minimumWordOverlap               = 0.05
 	minimumUncaptionedSpeechDuration = 0.25
+	// maximumFillerRemainder is the most sound next to a filler that is still
+	// taken as part of it; anything longer may be speech the transcriber missed.
+	maximumFillerRemainder = 1.0
 )
 
 func toSegments(cleanSegments []transcription.Segment) []Segment {
@@ -46,7 +49,11 @@ func removeSilencesFromSegments(segments []transcription.Segment, silences []ffm
 		for i, speechRange := range ranges {
 			words := wordsByRange[i]
 			if len(words) == 0 {
-				if speechRange.End-speechRange.Start >= minimumUncaptionedSpeechDuration {
+				// A range with a filler is handled below, with the gaps between segments.
+				hasFiller := slices.ContainsFunc(removedFillers, func(filler transcription.Word) bool {
+					return filler.Start < speechRange.End && filler.End > speechRange.Start
+				})
+				if !hasFiller && speechRange.End-speechRange.Start >= minimumUncaptionedSpeechDuration {
 					refined = append(refined, transcription.Segment{Start: speechRange.Start, End: speechRange.End})
 				}
 				continue
@@ -61,26 +68,27 @@ func removeSilencesFromSegments(segments []transcription.Segment, silences []ffm
 		}
 	}
 
+	return insertUncaptionedSpeechGaps(refined, silences, removedFillers)
+}
+
+func insertUncaptionedSpeechGaps(segments []transcription.Segment, silences []ffmpeg.SilenceRange, removedFillers []transcription.Word) []transcription.Segment {
+	if len(segments) < 2 {
+		return segments
+	}
+
 	excluded := slices.Clone(silences)
 	for _, filler := range removedFillers {
 		excluded = append(excluded, ffmpeg.SilenceRange{Start: filler.Start, End: filler.End})
-	}
-	return insertUncaptionedSpeechGaps(refined, excluded)
-}
-
-func insertUncaptionedSpeechGaps(segments []transcription.Segment, excluded []ffmpeg.SilenceRange) []transcription.Segment {
-	if len(segments) < 2 {
-		return segments
 	}
 
 	withGaps := make([]transcription.Segment, 0, len(segments))
 	for i, segment := range segments {
 		if i > 0 {
-			previous := segments[i-1]
-			if segment.Start > previous.End {
-				for _, speechRange := range speechRangesAfterSilence(previous.End, segment.Start, excluded) {
-					if speechRange.End-speechRange.Start >= minimumUncaptionedSpeechDuration {
-						withGaps = append(withGaps, transcription.Segment{Start: speechRange.Start, End: speechRange.End})
+			gap := ffmpeg.SilenceRange{Start: segments[i-1].End, End: segment.Start}
+			if gap.End > gap.Start {
+				for _, speech := range speechRangesAfterSilence(gap.Start, gap.End, excluded) {
+					if speech.End-speech.Start >= minimumUncaptionedSpeechDuration && !isFillerRemainder(speech, gap, removedFillers) {
+						withGaps = append(withGaps, transcription.Segment{Start: speech.Start, End: speech.End})
 					}
 				}
 			}
@@ -89,6 +97,18 @@ func insertUncaptionedSpeechGaps(segments []transcription.Segment, excluded []ff
 	}
 
 	return withGaps
+}
+
+// isFillerRemainder reports whether speech in a gap between words is the rest
+// of a removed filler: transcribers often mark only a sliver of a drawn-out
+// "uh". Sound that also touches a word is kept, as it may belong to the word.
+func isFillerRemainder(speech, gap ffmpeg.SilenceRange, fillers []transcription.Word) bool {
+	if speech.Start <= gap.Start || speech.End >= gap.End || speech.End-speech.Start > maximumFillerRemainder {
+		return false
+	}
+	return slices.ContainsFunc(fillers, func(filler transcription.Word) bool {
+		return speech.Start == filler.End || speech.End == filler.Start
+	})
 }
 
 func speechRangesAfterSilence(start, end float64, silences []ffmpeg.SilenceRange) []ffmpeg.SilenceRange {
