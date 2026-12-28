@@ -13,14 +13,25 @@ import (
 
 const defaultBinaryPath = "whisper-cli"
 
+// Whisper is trained to drop hesitations, so we prime the decoder with a
+// prompt full of them. It conditions the model to write fillers down verbatim.
+const (
+	fillerPromptEnglish = "Um, so, uh... I mean, hmm, you know, uh, well."
+	fillerPromptSpanish = "Eh, bueno... em, o sea, este, mmm, eh, pues."
+	fillerPromptNeutral = "Um, uh, eh, em, mmm, hmm."
+)
+
 type Options struct {
 	BinaryPath string
 	ModelPath  string
+	// Prompt overrides the default filler prompt. Set it to "-" to send none.
+	Prompt string
 }
 
 type Client struct {
 	BinaryPath string
 	ModelPath  string
+	Prompt     string
 }
 
 type TranscribeOptions struct {
@@ -79,7 +90,7 @@ type Token struct {
 }
 
 func NewClient(opts Options) Client {
-	return Client{BinaryPath: opts.BinaryPath, ModelPath: opts.ModelPath}
+	return Client{BinaryPath: opts.BinaryPath, ModelPath: opts.ModelPath, Prompt: opts.Prompt}
 }
 
 func (c Client) Transcribe(ctx context.Context, opts TranscribeOptions) (*TranscriptionResponse, error) {
@@ -114,7 +125,7 @@ func (c Client) Transcribe(ctx context.Context, opts TranscribeOptions) (*Transc
 	defer os.RemoveAll(outputDir)
 
 	outputPrefix := filepath.Join(outputDir, "transcription")
-	args := transcribeArgs(modelPath, opts, outputPrefix)
+	args := transcribeArgs(modelPath, opts, outputPrefix, c.Prompt)
 	cmd := exec.CommandContext(ctx, resolvedBinary, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -138,13 +149,13 @@ func (c Client) Transcribe(ctx context.Context, opts TranscribeOptions) (*Transc
 	return &response, nil
 }
 
-func transcribeArgs(modelPath string, opts TranscribeOptions, outputPrefix string) []string {
+func transcribeArgs(modelPath string, opts TranscribeOptions, outputPrefix string, prompt string) []string {
 	language := opts.Language
 	if opts.DetectLanguage || language == "" {
 		language = "auto"
 	}
 
-	return []string{
+	args := []string{
 		"-m", modelPath,
 		"-f", opts.AudioPath,
 		"-l", language,
@@ -152,5 +163,28 @@ func transcribeArgs(modelPath string, opts TranscribeOptions, outputPrefix strin
 		"-ojf",
 		"-of", outputPrefix,
 		"-np",
+	}
+	if prompt = fillerPrompt(prompt, language); prompt != "" {
+		args = append(args, "--prompt", prompt)
+	}
+	return args
+}
+
+func fillerPrompt(override string, language string) string {
+	switch strings.TrimSpace(override) {
+	case "":
+	case "-":
+		return ""
+	default:
+		return strings.TrimSpace(override)
+	}
+
+	switch strings.ToLower(language) {
+	case "en":
+		return fillerPromptEnglish
+	case "es":
+		return fillerPromptSpanish
+	default:
+		return fillerPromptNeutral
 	}
 }

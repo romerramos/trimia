@@ -59,13 +59,27 @@ type Word struct {
 	Speaker        int
 }
 
+const (
+	defaultSilenceGap         = 0.35
+	defaultSentenceMinSeconds = 2.0
+	defaultMaxSegmentSeconds  = 12.0
+)
+
+// fillerWords holds hesitation sounds with repeated letters collapsed, so
+// "ummm" and "ehhh" match "um" and "eh". Lexical fillers such as "este" or
+// "o sea" are left out because they are also ordinary words.
+var fillerWords = map[string]bool{
+	// English
+	"uh": true, "um": true, "uhm": true, "er": true, "erm": true,
+	"mhm": true, "m-m": true, "uh-uh": true, "uh-huh": true, "nuh-uh": true,
+	// Spanish
+	"eh": true, "em": true, "ehm": true, "ah": true, "ahm": true,
+	// Shared
+	"m": true, "hm": true, "mh": true,
+}
+
 func IsFillerWord(word string) bool {
-	switch normalizeWord(word) {
-	case "uh", "um", "mhmm", "mm-mm", "uh-uh", "uh-huh", "nuh-uh":
-		return true
-	default:
-		return false
-	}
+	return fillerWords[collapseRepeatedLetters(normalizeWord(word))]
 }
 
 func FillerWords(words []Word) []Word {
@@ -108,6 +122,57 @@ func JoinWords(words []Word) string {
 	return strings.TrimSpace(buffer.String())
 }
 
+// SegmentWords groups words into segments, splitting on silence gaps, at
+// sentence ends once a segment is long enough, and at a maximum length.
+func SegmentWords(words []Word) []Segment {
+	segments := make([]Segment, 0, len(words))
+	if len(words) == 0 {
+		return segments
+	}
+
+	start := 0
+	for i := 1; i < len(words); i++ {
+		if shouldSplitSegment(words[start], words[i-1], words[i]) {
+			segments = append(segments, segmentFromWords(words[start:i]))
+			start = i
+		}
+	}
+	segments = append(segments, segmentFromWords(words[start:]))
+
+	return segments
+}
+
+func shouldSplitSegment(first Word, previous Word, current Word) bool {
+	if current.Start-previous.End >= defaultSilenceGap {
+		return true
+	}
+
+	duration := previous.End - first.Start
+	if duration >= defaultMaxSegmentSeconds {
+		return true
+	}
+
+	return duration >= defaultSentenceMinSeconds && endsSentence(previous.PunctuatedWord)
+}
+
+func segmentFromWords(words []Word) Segment {
+	return Segment{
+		Text:  JoinWords(words),
+		Start: words[0].Start,
+		End:   words[len(words)-1].End,
+		Words: words,
+	}
+}
+
+func endsSentence(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	last := text[len(text)-1]
+	return last == '.' || last == '?' || last == '!'
+}
+
 func ProviderOrDefault(provider Provider) Provider {
 	if provider == "" {
 		return ProviderWhisperCPP
@@ -122,6 +187,19 @@ func isClosingPunctuation(text string) bool {
 
 func normalizeWord(word string) string {
 	word = strings.ToLower(strings.TrimSpace(word))
-	word = strings.Trim(word, ".,!?;:\"'()[]{}")
+	word = strings.Trim(word, ".,!?;:\"'()[]{}¿¡…")
 	return word
+}
+
+func collapseRepeatedLetters(word string) string {
+	var builder strings.Builder
+	var previous rune
+	for i, r := range word {
+		if i > 0 && r == previous {
+			continue
+		}
+		builder.WriteRune(r)
+		previous = r
+	}
+	return builder.String()
 }

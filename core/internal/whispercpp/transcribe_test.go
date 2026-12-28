@@ -8,10 +8,40 @@ import (
 )
 
 func TestTranscribeArgsUsesAutoLanguageWhenDetecting(t *testing.T) {
-	args := transcribeArgs("model.bin", TranscribeOptions{AudioPath: "audio.wav", DetectLanguage: true}, "out/transcript")
-	want := []string{"-m", "model.bin", "-f", "audio.wav", "-l", "auto", "-oj", "-ojf", "-of", "out/transcript", "-np"}
+	args := transcribeArgs("model.bin", TranscribeOptions{AudioPath: "audio.wav", DetectLanguage: true}, "out/transcript", "")
+	want := []string{"-m", "model.bin", "-f", "audio.wav", "-l", "auto", "-oj", "-ojf", "-of", "out/transcript", "-np", "--prompt", fillerPromptNeutral}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args = %#v, want %#v", args, want)
+	}
+}
+
+func TestTranscribeArgsPicksFillerPromptByLanguage(t *testing.T) {
+	cases := []struct {
+		name     string
+		language string
+		override string
+		want     string
+	}{
+		{name: "spanish", language: "es", want: fillerPromptSpanish},
+		{name: "english", language: "en", want: fillerPromptEnglish},
+		{name: "override", language: "es", override: "Custom prompt.", want: "Custom prompt."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := transcribeArgs("model.bin", TranscribeOptions{AudioPath: "audio.wav", Language: tc.language}, "out/transcript", tc.override)
+			if got := args[len(args)-1]; got != tc.want {
+				t.Fatalf("prompt = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTranscribeArgsOmitsPromptWhenDisabled(t *testing.T) {
+	args := transcribeArgs("model.bin", TranscribeOptions{AudioPath: "audio.wav", Language: "es"}, "out/transcript", "-")
+	for _, arg := range args {
+		if arg == "--prompt" {
+			t.Fatalf("args = %#v, want no prompt", args)
+		}
 	}
 }
 
