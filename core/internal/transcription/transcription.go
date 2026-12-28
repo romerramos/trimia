@@ -1,7 +1,7 @@
 package transcription
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"strings"
 )
@@ -106,12 +106,9 @@ func NonFillerWords(words []Word) []Word {
 }
 
 func JoinWords(words []Word) string {
-	var buffer bytes.Buffer
+	var buffer strings.Builder
 	for i, word := range words {
-		text := word.PunctuatedWord
-		if text == "" {
-			text = word.Word
-		}
+		text := cmp.Or(word.PunctuatedWord, word.Word)
 
 		if i > 0 && !isClosingPunctuation(text) {
 			buffer.WriteByte(' ')
@@ -134,11 +131,11 @@ func SegmentWords(words []Word) []Segment {
 	start := 0
 	for i := 1; i < len(words); i++ {
 		if shouldSplitSegment(words[start], words[i-1], words[i]) {
-			segments = append(segments, segmentFromWords(words[start:i]))
+			segments = append(segments, SegmentFromWords(words[start:i]))
 			start = i
 		}
 	}
-	segments = append(segments, segmentFromWords(words[start:]))
+	segments = append(segments, SegmentFromWords(words[start:]))
 
 	return segments
 }
@@ -156,7 +153,8 @@ func shouldSplitSegment(first Word, previous Word, current Word) bool {
 	return duration >= defaultSentenceMinSeconds && endsSentence(previous.PunctuatedWord)
 }
 
-func segmentFromWords(words []Word) Segment {
+// SegmentFromWords makes one segment spanning words, which must not be empty.
+func SegmentFromWords(words []Word) Segment {
 	return Segment{
 		Text:  JoinWords(words),
 		Start: words[0].Start,

@@ -182,3 +182,25 @@ func TestToTranscriptionRemovesKnownFillers(t *testing.T) {
 		t.Fatalf("filler words = %#v", result.FillerWords)
 	}
 }
+
+func TestToTranscriptionKeepsOpeningPunctuationWithNextWord(t *testing.T) {
+	response := &TranscriptionResponse{Transcription: []TranscriptionItem{{
+		Text: " Hola ¿Qué tal?",
+		Tokens: []Token{
+			{Text: " Hola", Offsets: Offsets{From: 100, To: 500}, P: 0.9},
+			{Text: " ¿", Offsets: Offsets{From: 500, To: 520}, P: 0.9},
+			{Text: "Qu", Offsets: Offsets{From: 520, To: 600}, P: 0.9},
+			{Text: "é", Offsets: Offsets{From: 600, To: 700}, P: 0.9},
+			{Text: " tal", Offsets: Offsets{From: 700, To: 900}, P: 0.9},
+			{Text: "?", Offsets: Offsets{From: 900, To: 920}, P: 0.9},
+		},
+	}}}
+
+	words := ToTranscription(response).Words
+	if len(words) != 3 {
+		t.Fatalf("words = %#v, want Hola, ¿Qué and tal?", words)
+	}
+	if words[0].PunctuatedWord != "Hola" || words[1].Word != "Qué" || words[1].PunctuatedWord != "¿Qué" || words[1].Start != 0.5 {
+		t.Fatalf("words = %#v", words)
+	}
+}

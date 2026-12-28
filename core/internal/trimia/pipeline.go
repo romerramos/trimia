@@ -42,6 +42,12 @@ func (p pipeline) Run(ctx context.Context, opts ProcessOptions) (*ProcessResult,
 		return nil, err
 	}
 
+	closeLog, err := p.openLog(opts.LogDir)
+	if err != nil {
+		return nil, err
+	}
+	defer closeLog()
+
 	analysis, err := p.Analyze(ctx, processToAnalyzeOptions(opts))
 	if err != nil {
 		return nil, err
@@ -73,32 +79,18 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 		return nil, err
 	}
 
-	logFile, logPath, err := createRunLog(opts.LogDir)
+	closeLog, err := p.openLog(opts.LogDir)
 	if err != nil {
 		return nil, err
 	}
-	if logFile != nil {
-		defer logFile.Close()
-		p.logWriter = logFile
-		p.logger = log.New(logFile, "", log.LstdFlags)
-		fmt.Printf("Logging to %s\n", logPath)
-		fmt.Printf("Run: tail -f %s\n", logPath)
-	}
+	defer closeLog()
 	p.Progress = opts.Progress
 
-	processOpts := applyDefaults(ProcessOptions{
-		InputPath:           opts.InputPath,
-		Transcriber:         opts.Transcriber,
-		TranscriberProvider: opts.TranscriberProvider,
-		RemoveSilence:       opts.RemoveSilence,
-		RemoveFillerWords:   opts.RemoveFillerWords,
-		Language:            opts.Language,
-		DetectLanguage:      opts.DetectLanguage,
-	})
+	opts = applyDefaults(opts)
 	cuts := cutsOrDefault(opts.Cuts)
 
 	p.logf("analyze: input=%s", opts.InputPath)
-	p.logf("analyze: options cuts=%+v detect_language=%t language=%q keep_temp_files=%t", cuts, processOpts.DetectLanguage, processOpts.Language, opts.KeepTempFiles)
+	p.logf("analyze: options cuts=%+v detect_language=%t language=%q keep_temp_files=%t", cuts, opts.DetectLanguage, opts.Language, opts.KeepTempFiles)
 	p.logf("probe input: starting")
 	inputDuration, err := p.mediaProcessor.ProbeDuration(ctx, opts.InputPath)
 	if err != nil {
@@ -107,15 +99,13 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 	p.logf("probe input: completed duration=%.2fs", inputDuration)
 
 	audioPath := opts.AudioPath
-	usingProvidedAudio := audioPath != ""
+	keepAudio := audioPath != "" || opts.KeepTempFiles
 	if audioPath == "" {
-		var err error
-		audioPath, err = createTempAudioPath()
-		if err != nil {
+		if audioPath, err = createTempAudioPath(); err != nil {
 			return nil, err
 		}
 
-		if !opts.KeepTempFiles {
+		if !keepAudio {
 			defer os.Remove(audioPath)
 		}
 
@@ -138,14 +128,14 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 		p.progress("Extracting audio", 100)
 	}
 
-	p.logf("transcribe: starting provider=%s", processOpts.TranscriberProvider)
+	p.logf("transcribe: starting provider=%s", opts.TranscriberProvider)
 	stopTranscribeProgress := p.startIndeterminateProgress("Transcribing")
 	transcript, err := p.transcriber.Transcribe(ctx, transcription.TranscribeOptions{
 		AudioPath:      audioPath,
 		ContentType:    "audio/wav",
-		Language:       processOpts.Language,
-		DetectLanguage: processOpts.DetectLanguage,
-		FillerWords:    processOpts.RemoveFillerWords,
+		Language:       opts.Language,
+		DetectLanguage: opts.DetectLanguage,
+		FillerWords:    opts.RemoveFillerWords,
 		Punctuate:      true,
 		Utterances:     true,
 	})
@@ -161,7 +151,7 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 	}
 	// Local transcribers' timestamps are checked against the audio level: this
 	// keeps speech they missed and splits segments at long pauses inside them.
-	if processOpts.RemoveSilence && transcript.Provider != transcription.ProviderDeepgram {
+	if opts.RemoveSilence && transcript.Provider != transcription.ProviderDeepgram {
 		p.logf("detect silence: starting")
 		silences, err := p.mediaProcessor.DetectSilence(ctx, ffmpeg.DetectSilenceOptions{
 			AudioPath: audioPath,
@@ -171,7 +161,11 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 			return nil, err
 		}
 		p.logf("detect silence: completed ranges=%d", len(silences))
-		cleanSegments = removeSilencesFromSegments(cleanSegments, silences)
+		var removedFillers []transcription.Word
+		if opts.RemoveFillerWords {
+			removedFillers = transcript.FillerWords
+		}
+		cleanSegments = removeSilencesFromSegments(cleanSegments, silences, removedFillers)
 		if len(cleanSegments) == 0 {
 			return nil, errors.New("no speech segments found after silence detection")
 		}
@@ -180,15 +174,11 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 
 	segments := toSegments(cleanSegments)
 	estimatedOutputDuration := estimateOutputDuration(segments, cuts)
-	estimatedRemovedSeconds := inputDuration - estimatedOutputDuration
-	estimatedRemovedPercent := 0.0
-	if inputDuration > 0 {
-		estimatedRemovedPercent = estimatedRemovedSeconds / inputDuration * 100
-	}
+	estimatedRemovedSeconds, estimatedRemovedPercent := Removed(inputDuration, estimatedOutputDuration)
 	p.logf("analyze: completed estimated_removed=%.2fs estimated_removed_percent=%.1f", estimatedRemovedSeconds, estimatedRemovedPercent)
 
 	resultAudioPath := ""
-	if opts.KeepTempFiles || usingProvidedAudio {
+	if keepAudio {
 		resultAudioPath = audioPath
 	}
 
@@ -212,17 +202,11 @@ func (p pipeline) Render(ctx context.Context, opts RenderOptions) (*RenderResult
 		return nil, err
 	}
 
-	logFile, logPath, err := createRunLog(opts.LogDir)
+	closeLog, err := p.openLog(opts.LogDir)
 	if err != nil {
 		return nil, err
 	}
-	if logFile != nil {
-		defer logFile.Close()
-		p.logWriter = logFile
-		p.logger = log.New(logFile, "", log.LstdFlags)
-		fmt.Printf("Logging to %s\n", logPath)
-		fmt.Printf("Run: tail -f %s\n", logPath)
-	}
+	defer closeLog()
 	p.Progress = opts.Progress
 
 	cuts := cutsOrDefault(opts.Cuts)
@@ -272,11 +256,7 @@ func (p pipeline) Render(ctx context.Context, opts RenderOptions) (*RenderResult
 	}
 	p.logf("probe output: completed duration=%.2fs", outputDuration)
 
-	removedSeconds := inputDuration - outputDuration
-	removedPercent := 0.0
-	if inputDuration > 0 {
-		removedPercent = removedSeconds / inputDuration * 100
-	}
+	removedSeconds, removedPercent := Removed(inputDuration, outputDuration)
 	p.logf("render: completed removed=%.2fs removed_percent=%.1f output=%s", removedSeconds, removedPercent, opts.OutputPath)
 
 	return &RenderResult{
@@ -287,6 +267,24 @@ func (p pipeline) Render(ctx context.Context, opts RenderOptions) (*RenderResult
 		RemovedSeconds:        removedSeconds,
 		RemovedPercent:        removedPercent,
 	}, nil
+}
+
+// openLog starts a run log in logDir, unless logDir is empty or a log is
+// already open. The returned function closes the log it opened.
+func (p *pipeline) openLog(logDir string) (func(), error) {
+	if logDir == "" || p.logger != nil {
+		return func() {}, nil
+	}
+
+	file, path, err := createRunLog(logDir)
+	if err != nil {
+		return nil, err
+	}
+	p.logWriter = file
+	p.logger = log.New(file, "", log.LstdFlags)
+	fmt.Printf("Logging to %s\n", path)
+	fmt.Printf("Run: tail -f %s\n", path)
+	return func() { file.Close() }, nil
 }
 
 func (p pipeline) logf(format string, args ...any) {
@@ -342,10 +340,6 @@ func (p pipeline) startIndeterminateProgress(phase string) func() {
 }
 
 func createRunLog(logDir string) (*os.File, string, error) {
-	if logDir == "" {
-		return nil, "", nil
-	}
-
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return nil, "", fmt.Errorf("create log directory: %w", err)
 	}
@@ -365,10 +359,9 @@ func describeCuts(pieces []ffmpeg.Segment) string {
 	if len(pieces) == 0 {
 		return "pieces=0"
 	}
-	kept, shortest, under1s := 0.0, math.Inf(1), 0
+	kept, shortest, under1s := ffmpeg.TotalDuration(pieces), math.Inf(1), 0
 	for _, piece := range pieces {
 		duration := piece.End - piece.Start
-		kept += duration
 		shortest = math.Min(shortest, duration)
 		if duration < 1 {
 			under1s++

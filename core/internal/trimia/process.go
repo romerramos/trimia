@@ -6,17 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"romerramos/trimia/internal/transcription"
-	"romerramos/trimia/pkg/ffmpeg"
-)
-
-const (
-	minimumSegmentDuration           = 0.05
-	minimumWordOverlap               = 0.05
-	minimumUncaptionedSpeechDuration = 0.25
 )
 
 type ProcessOptions struct {
@@ -157,58 +149,36 @@ func Render(ctx context.Context, opts RenderOptions) (*RenderResult, error) {
 }
 
 func validateProcessOptions(opts ProcessOptions) error {
-	if opts.InputPath == "" {
-		return errors.New("input path is required")
-	}
-
 	if opts.OutputPath == "" {
 		return errors.New("output path is required")
 	}
-
-	if opts.Transcriber == nil {
-		return errors.New("transcriber is required")
-	}
-
-	if _, err := os.Stat(opts.InputPath); err != nil {
-		return fmt.Errorf("input file: %w", err)
-	}
-
-	return nil
+	return validateAnalyzeOptions(processToAnalyzeOptions(opts))
 }
 
 func validateAnalyzeOptions(opts AnalyzeOptions) error {
-	if opts.InputPath == "" {
-		return errors.New("input path is required")
-	}
-
 	if opts.Transcriber == nil {
 		return errors.New("transcriber is required")
 	}
-
-	if _, err := os.Stat(opts.InputPath); err != nil {
-		return fmt.Errorf("input file: %w", err)
-	}
-
-	return nil
+	return validateInputPath(opts.InputPath)
 }
 
 func validateRenderOptions(opts RenderOptions) error {
-	if opts.InputPath == "" {
-		return errors.New("input path is required")
-	}
-
 	if opts.OutputPath == "" {
 		return errors.New("output path is required")
 	}
-
-	if len(includedSegments(opts.Segments)) == 0 {
+	if len(toFFmpegSegments(opts.Segments)) == 0 {
 		return errors.New("at least one included segment is required")
 	}
+	return validateInputPath(opts.InputPath)
+}
 
-	if _, err := os.Stat(opts.InputPath); err != nil {
+func validateInputPath(path string) error {
+	if path == "" {
+		return errors.New("input path is required")
+	}
+	if _, err := os.Stat(path); err != nil {
 		return fmt.Errorf("input file: %w", err)
 	}
-
 	return nil
 }
 
@@ -246,7 +216,7 @@ func processToRenderOptions(opts ProcessOptions, segments []Segment) RenderOptio
 	}
 }
 
-func applyDefaults(opts ProcessOptions) ProcessOptions {
+func applyDefaults(opts AnalyzeOptions) AnalyzeOptions {
 	opts.TranscriberProvider = transcription.ProviderOrDefault(opts.TranscriberProvider)
 
 	if !opts.RemoveSilence && !opts.RemoveFillerWords {
@@ -278,226 +248,14 @@ func createTempAudioPath() (string, error) {
 	return path, nil
 }
 
-func toSegments(cleanSegments []transcription.Segment) []Segment {
-	segments := make([]Segment, 0, len(cleanSegments))
-	for i, segment := range cleanSegments {
-		segments = append(segments, Segment{
-			ID:       fmt.Sprintf("seg_%03d", i+1),
-			Start:    segment.Start,
-			End:      segment.End,
-			Text:     segment.Text,
-			Included: true,
-			Words:    segment.Words,
-		})
+// Removed returns how much shorter the output is than the input, in seconds
+// and as a percentage of the input.
+func Removed(inputSeconds, outputSeconds float64) (seconds, percent float64) {
+	seconds = inputSeconds - outputSeconds
+	if inputSeconds > 0 {
+		percent = seconds / inputSeconds * 100
 	}
-
-	return normalizeSegments(segments)
-}
-
-func removeSilencesFromSegments(segments []transcription.Segment, silences []ffmpeg.SilenceRange) []transcription.Segment {
-	if len(segments) == 0 || len(silences) == 0 {
-		return segments
-	}
-
-	refined := make([]transcription.Segment, 0, len(segments))
-	for _, segment := range segments {
-		ranges := speechRangesAfterSilence(segment.Start, segment.End, silences)
-		wordsByRange := wordsByBestRange(segment.Words, ranges)
-		for i, speechRange := range ranges {
-			words := wordsByRange[i]
-			if len(words) == 0 {
-				if speechRange.End-speechRange.Start >= minimumUncaptionedSpeechDuration {
-					refined = append(refined, transcription.Segment{Start: speechRange.Start, End: speechRange.End})
-				}
-				continue
-			}
-
-			refined = append(refined, transcription.Segment{
-				Text:  transcription.JoinWords(words),
-				Start: maxFloat(speechRange.Start, words[0].Start),
-				End:   minFloat(speechRange.End, words[len(words)-1].End),
-				Words: words,
-			})
-		}
-	}
-
-	return insertUncaptionedSpeechGaps(refined, silences)
-}
-
-func insertUncaptionedSpeechGaps(segments []transcription.Segment, silences []ffmpeg.SilenceRange) []transcription.Segment {
-	if len(segments) < 2 {
-		return segments
-	}
-
-	withGaps := make([]transcription.Segment, 0, len(segments))
-	for i, segment := range segments {
-		if i > 0 {
-			previous := segments[i-1]
-			if segment.Start > previous.End {
-				for _, speechRange := range speechRangesAfterSilence(previous.End, segment.Start, silences) {
-					if speechRange.End-speechRange.Start >= minimumUncaptionedSpeechDuration {
-						withGaps = append(withGaps, transcription.Segment{Start: speechRange.Start, End: speechRange.End})
-					}
-				}
-			}
-		}
-		withGaps = append(withGaps, segment)
-	}
-
-	return withGaps
-}
-
-func speechRangesAfterSilence(start, end float64, silences []ffmpeg.SilenceRange) []ffmpeg.SilenceRange {
-	ranges := []ffmpeg.SilenceRange{{Start: start, End: end}}
-	for _, silence := range silences {
-		if silence.End <= start || silence.Start >= end {
-			continue
-		}
-
-		next := make([]ffmpeg.SilenceRange, 0, len(ranges)+1)
-		for _, speech := range ranges {
-			if silence.End <= speech.Start || silence.Start >= speech.End {
-				next = append(next, speech)
-				continue
-			}
-
-			leftEnd := minFloat(speech.End, silence.Start)
-			if leftEnd-speech.Start >= minimumSegmentDuration {
-				next = append(next, ffmpeg.SilenceRange{Start: speech.Start, End: leftEnd})
-			}
-
-			rightStart := maxFloat(speech.Start, silence.End)
-			if speech.End-rightStart >= minimumSegmentDuration {
-				next = append(next, ffmpeg.SilenceRange{Start: rightStart, End: speech.End})
-			}
-		}
-		ranges = next
-		if len(ranges) == 0 {
-			break
-		}
-	}
-
-	return ranges
-}
-
-func wordsByBestRange(words []transcription.Word, ranges []ffmpeg.SilenceRange) [][]transcription.Word {
-	grouped := make([][]transcription.Word, len(ranges))
-	for _, word := range words {
-		bestIndex := -1
-		bestOverlap := 0.0
-		for i, speechRange := range ranges {
-			overlap := overlapDuration(word.Start, word.End, speechRange.Start, speechRange.End)
-			if overlap > bestOverlap {
-				bestIndex = i
-				bestOverlap = overlap
-			}
-		}
-		if bestIndex < 0 || bestOverlap < minimumWordOverlap {
-			continue
-		}
-
-		speechRange := ranges[bestIndex]
-		word.Start = maxFloat(word.Start, speechRange.Start)
-		word.End = minFloat(word.End, speechRange.End)
-		if word.End <= word.Start {
-			continue
-		}
-		grouped[bestIndex] = append(grouped[bestIndex], word)
-	}
-
-	return grouped
-}
-
-func overlapDuration(aStart, aEnd, bStart, bEnd float64) float64 {
-	start := maxFloat(aStart, bStart)
-	end := minFloat(aEnd, bEnd)
-	if end <= start {
-		return 0
-	}
-	return end - start
-}
-
-func minFloat(a, b float64) float64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxFloat(a, b float64) float64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func normalizeSegments(segments []Segment) []Segment {
-	if len(segments) < 2 {
-		return segments
-	}
-
-	sort.SliceStable(segments, func(i, j int) bool {
-		return segments[i].Start < segments[j].Start
-	})
-
-	normalized := make([]Segment, 0, len(segments))
-	for _, segment := range segments {
-		if segment.End <= segment.Start {
-			continue
-		}
-
-		if len(normalized) > 0 {
-			previous := &normalized[len(normalized)-1]
-			if segment.Start < previous.End {
-				previous.End = segment.Start
-			}
-			if previous.End <= previous.Start {
-				normalized = normalized[:len(normalized)-1]
-			}
-		}
-
-		normalized = append(normalized, segment)
-	}
-
-	return normalized
-}
-
-func toFFmpegSegments(segments []Segment) []ffmpeg.Segment {
-	included := includedSegments(segments)
-	ffmpegSegments := make([]ffmpeg.Segment, 0, len(included))
-	for _, segment := range included {
-		ffmpegSegments = append(ffmpegSegments, ffmpeg.Segment{
-			Start: segment.Start,
-			End:   segment.End,
-		})
-	}
-
-	return ffmpegSegments
-}
-
-func includedSegments(segments []Segment) []Segment {
-	included := make([]Segment, 0, len(segments))
-	for _, segment := range segments {
-		if segment.Included {
-			included = append(included, segment)
-		}
-	}
-
-	return included
-}
-
-func estimateOutputDuration(segments []Segment, cuts CutSettings) float64 {
-	pieces, err := cuts.Pieces(segments)
-	if err != nil {
-		return 0
-	}
-
-	duration := 0.0
-	for _, piece := range pieces {
-		duration += piece.End - piece.Start
-	}
-
-	return duration
+	return seconds, percent
 }
 
 func DefaultOutputPath(inputPath string) string {

@@ -113,36 +113,21 @@ func TestTranscribe(t *testing.T) {
 		t.Fatalf("transcript = %q, want %q", got, "um Hello world.")
 	}
 
-	fillers := result.FillerWords()
-	if len(fillers) != 1 || fillers[0].Word != "um" {
-		t.Fatalf("fillers = %#v, want one um", fillers)
+	transcript := ToTranscription(result)
+	if len(transcript.FillerWords) != 1 || transcript.FillerWords[0].Word != "um" {
+		t.Fatalf("fillers = %#v, want one um", transcript.FillerWords)
 	}
 
-	if got := result.CleanTranscript(); got != "Hello world." {
-		t.Fatalf("clean transcript = %q, want %q", got, "Hello world.")
+	if transcript.CleanTranscript != "Hello world." {
+		t.Fatalf("clean transcript = %q, want %q", transcript.CleanTranscript, "Hello world.")
 	}
 
-	segments := result.CleanSegments()
-	if len(segments) != 1 {
-		t.Fatalf("segments len = %d, want 1", len(segments))
+	if len(transcript.Segments) != 1 {
+		t.Fatalf("segments len = %d, want 1", len(transcript.Segments))
 	}
 
-	segment := segments[0]
+	segment := transcript.Segments[0]
 	if segment.Text != "Hello world." || segment.Start != 0.30 || segment.End != 1.20 {
 		t.Fatalf("segment = %#v", segment)
-	}
-}
-
-func TestIsFillerWord(t *testing.T) {
-	for _, word := range []string{"uh", "um", "mhmm", "mm-mm", "uh-uh", "uh-huh", "nuh-uh", "Um,"} {
-		if !IsFillerWord(word) {
-			t.Fatalf("expected %q to be a filler word", word)
-		}
-	}
-
-	for _, word := range []string{"hello", "hmm", "like"} {
-		if IsFillerWord(word) {
-			t.Fatalf("expected %q not to be a filler word", word)
-		}
 	}
 }

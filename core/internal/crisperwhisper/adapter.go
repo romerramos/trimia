@@ -8,8 +8,6 @@ import (
 	"romerramos/trimia/internal/transcription"
 )
 
-const Provider = transcription.ProviderCrisperWhisper
-
 type Transcriber struct {
 	client Client
 }
@@ -32,7 +30,7 @@ func (t Transcriber) Transcribe(ctx context.Context, opts transcription.Transcri
 }
 
 func ToTranscription(response *TranscriptionResponse) *transcription.Transcription {
-	result := &transcription.Transcription{Provider: Provider}
+	result := &transcription.Transcription{Provider: transcription.ProviderCrisperWhisper}
 	if response == nil {
 		return result
 	}
@@ -44,11 +42,12 @@ func ToTranscription(response *TranscriptionResponse) *transcription.Transcripti
 		}
 	}
 
+	cleanWords := transcription.NonFillerWords(words)
 	result.Words = words
 	result.FillerWords = transcription.FillerWords(words)
 	result.OriginalTranscript = transcription.JoinWords(words)
-	result.CleanTranscript = transcription.JoinWords(transcription.NonFillerWords(words))
-	result.Segments = transcription.SegmentWords(transcription.NonFillerWords(words))
+	result.CleanTranscript = transcription.JoinWords(cleanWords)
+	result.Segments = transcription.SegmentWords(cleanWords)
 	result.Metadata.Duration = response.Duration
 	return result
 }

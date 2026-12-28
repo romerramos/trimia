@@ -6,8 +6,6 @@ import (
 	"romerramos/trimia/internal/transcription"
 )
 
-const Provider = transcription.ProviderDeepgram
-
 type Transcriber struct {
 	client *Client
 }
@@ -20,7 +18,6 @@ func (t Transcriber) Transcribe(ctx context.Context, opts transcription.Transcri
 	response, err := t.client.Transcribe(ctx, TranscribeOptions{
 		AudioPath:      opts.AudioPath,
 		ContentType:    opts.ContentType,
-		Model:          "nova-3",
 		Language:       opts.Language,
 		DetectLanguage: opts.DetectLanguage,
 		FillerWords:    opts.FillerWords,
@@ -54,31 +51,17 @@ func ToTranscription(response *TranscriptionResponse) *transcription.Transcripti
 
 	if len(response.Results.Utterances) == 0 {
 		if len(cleanWords) > 0 {
-			result.Segments = []transcription.Segment{{
-				Text:  transcription.JoinWords(cleanWords),
-				Start: cleanWords[0].Start,
-				End:   cleanWords[len(cleanWords)-1].End,
-				Words: cleanWords,
-			}}
+			result.Segments = []transcription.Segment{transcription.SegmentFromWords(cleanWords)}
 		}
 		return result
 	}
 
-	segments := make([]transcription.Segment, 0, len(response.Results.Utterances))
 	for _, utterance := range response.Results.Utterances {
-		segmentWords := transcription.NonFillerWords(wordsToTranscriptionWords(utterance.Words))
-		if len(segmentWords) == 0 {
-			continue
+		words := transcription.NonFillerWords(wordsToTranscriptionWords(utterance.Words))
+		if len(words) > 0 {
+			result.Segments = append(result.Segments, transcription.SegmentFromWords(words))
 		}
-
-		segments = append(segments, transcription.Segment{
-			Text:  transcription.JoinWords(segmentWords),
-			Start: segmentWords[0].Start,
-			End:   segmentWords[len(segmentWords)-1].End,
-			Words: segmentWords,
-		})
 	}
-	result.Segments = segments
 
 	return result
 }

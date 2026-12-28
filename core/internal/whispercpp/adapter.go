@@ -2,13 +2,12 @@ package whispercpp
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"unicode"
 
 	"romerramos/trimia/internal/transcription"
 )
-
-const Provider = transcription.ProviderWhisperCPP
 
 type Transcriber struct {
 	client Client
@@ -32,7 +31,7 @@ func (t Transcriber) Transcribe(ctx context.Context, opts transcription.Transcri
 }
 
 func ToTranscription(response *TranscriptionResponse) *transcription.Transcription {
-	result := &transcription.Transcription{Provider: Provider}
+	result := &transcription.Transcription{Provider: transcription.ProviderWhisperCPP}
 	if response == nil {
 		return result
 	}
@@ -65,52 +64,51 @@ func ToTranscription(response *TranscriptionResponse) *transcription.Transcripti
 	return result
 }
 
+// tokensToWords joins whisper's tokens into words. A token that starts with a
+// space begins a new word; the others, and closing punctuation, continue the
+// previous one.
 func tokensToWords(tokens []Token) []transcription.Word {
 	words := make([]transcription.Word, 0, len(tokens))
 	for _, token := range tokens {
-		rawText := token.Text
-		text := strings.TrimSpace(rawText)
+		text := strings.TrimSpace(token.Text)
 		if text == "" || isSpecialToken(text) {
 			continue
 		}
 
-		if isPunctuationOnly(text) {
-			if len(words) == 0 {
+		bare := strings.TrimFunc(text, unicode.IsPunct)
+		startsWord := len(words) == 0 || startsWithSpace(token.Text)
+		if bare == "" {
+			// Opening punctuation such as "¿" belongs to the word after it.
+			startsWord = isOpeningPunctuation(text) && startsWord
+			if len(words) == 0 && !startsWord {
 				continue
 			}
-			previous := &words[len(words)-1]
-			previous.PunctuatedWord += text
-			previous.End = millisecondsToSeconds(token.Offsets.To)
-			if token.P < previous.Confidence {
-				previous.Confidence = token.P
-			}
-			continue
 		}
-		if len(words) > 0 && !startsWithSpace(rawText) {
-			previous := &words[len(words)-1]
-			previous.Word += strings.TrimFunc(text, unicode.IsPunct)
-			previous.PunctuatedWord += text
-			previous.End = millisecondsToSeconds(token.Offsets.To)
-			if token.P < previous.Confidence {
-				previous.Confidence = token.P
-			}
+
+		if startsWord {
+			words = append(words, transcription.Word{
+				Word:           bare,
+				PunctuatedWord: text,
+				Start:          millisecondsToSeconds(token.Offsets.From),
+				End:            millisecondsToSeconds(token.Offsets.To),
+				Confidence:     token.P,
+			})
 			continue
 		}
 
-		word := transcription.Word{
-			Word:           strings.TrimFunc(text, unicode.IsPunct),
-			PunctuatedWord: text,
-			Start:          millisecondsToSeconds(token.Offsets.From),
-			End:            millisecondsToSeconds(token.Offsets.To),
-			Confidence:     token.P,
-		}
-		if word.Word == "" {
-			continue
-		}
-		words = append(words, word)
+		word := &words[len(words)-1]
+		word.Word += bare
+		word.PunctuatedWord += text
+		word.End = millisecondsToSeconds(token.Offsets.To)
+		word.Confidence = min(word.Confidence, token.P)
 	}
 
-	return words
+	// Punctuation that no word followed.
+	return slices.DeleteFunc(words, func(word transcription.Word) bool { return word.Word == "" })
+}
+
+func isOpeningPunctuation(text string) bool {
+	return strings.Trim(text, "¿¡([{«“") == ""
 }
 
 func startsWithSpace(text string) bool {
@@ -140,15 +138,6 @@ func joinSegmentText(segments []transcription.Segment) string {
 
 func isSpecialToken(text string) bool {
 	return strings.HasPrefix(text, "[_") && strings.HasSuffix(text, "]")
-}
-
-func isPunctuationOnly(text string) bool {
-	for _, r := range text {
-		if !unicode.IsPunct(r) {
-			return false
-		}
-	}
-	return text != ""
 }
 
 func millisecondsToSeconds(value int) float64 {

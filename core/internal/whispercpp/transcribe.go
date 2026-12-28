@@ -1,6 +1,7 @@
 package whispercpp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,9 +30,7 @@ type Options struct {
 }
 
 type Client struct {
-	BinaryPath string
-	ModelPath  string
-	Prompt     string
+	opts Options
 }
 
 type TranscribeOptions struct {
@@ -90,7 +89,7 @@ type Token struct {
 }
 
 func NewClient(opts Options) Client {
-	return Client{BinaryPath: opts.BinaryPath, ModelPath: opts.ModelPath, Prompt: opts.Prompt}
+	return Client{opts: opts}
 }
 
 func (c Client) Transcribe(ctx context.Context, opts TranscribeOptions) (*TranscriptionResponse, error) {
@@ -101,7 +100,7 @@ func (c Client) Transcribe(ctx context.Context, opts TranscribeOptions) (*Transc
 		return nil, fmt.Errorf("audio file: %w", err)
 	}
 
-	modelPath := c.ModelPath
+	modelPath := c.opts.ModelPath
 	if modelPath == "" {
 		return nil, errors.New("whisper.cpp model path is required")
 	}
@@ -109,11 +108,7 @@ func (c Client) Transcribe(ctx context.Context, opts TranscribeOptions) (*Transc
 		return nil, fmt.Errorf("whisper.cpp model file: %w", err)
 	}
 
-	binaryPath := c.BinaryPath
-	if binaryPath == "" {
-		binaryPath = defaultBinaryPath
-	}
-	resolvedBinary, err := exec.LookPath(binaryPath)
+	resolvedBinary, err := exec.LookPath(cmp.Or(c.opts.BinaryPath, defaultBinaryPath))
 	if err != nil {
 		return nil, fmt.Errorf("whisper.cpp executable not found: %w", err)
 	}
@@ -125,7 +120,7 @@ func (c Client) Transcribe(ctx context.Context, opts TranscribeOptions) (*Transc
 	defer os.RemoveAll(outputDir)
 
 	outputPrefix := filepath.Join(outputDir, "transcription")
-	args := transcribeArgs(modelPath, opts, outputPrefix, c.Prompt)
+	args := transcribeArgs(modelPath, opts, outputPrefix, c.opts.Prompt)
 	cmd := exec.CommandContext(ctx, resolvedBinary, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {

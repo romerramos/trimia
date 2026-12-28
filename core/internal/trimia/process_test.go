@@ -204,12 +204,12 @@ func TestRemoveSilencesPreservesUncaptionedNonSilentGap(t *testing.T) {
 		{Text: "second", Start: 110.14, End: 112, Words: []transcription.Word{{Word: "second", PunctuatedWord: "second", Start: 110.14, End: 111}}},
 	}
 
-	refined := removeSilencesFromSegments(segments, nil)
+	refined := removeSilencesFromSegments(segments, nil, nil)
 	if len(refined) != 2 {
 		t.Fatalf("nil silences should not add gaps: %#v", refined)
 	}
 
-	refined = removeSilencesFromSegments(segments, []ffmpeg.SilenceRange{{Start: 99, End: 99.5}})
+	refined = removeSilencesFromSegments(segments, []ffmpeg.SilenceRange{{Start: 99, End: 99.5}}, nil)
 	if len(refined) != 3 {
 		t.Fatalf("segments len = %d, want 3: %#v", len(refined), refined)
 	}
@@ -428,13 +428,45 @@ func transcriptionResponseWithWords() *transcription.Transcription {
 }
 
 func TestApplyDefaultsExplicitLanguageWinsOverDetection(t *testing.T) {
-	opts := applyDefaults(ProcessOptions{Language: "es", DetectLanguage: true})
+	opts := applyDefaults(AnalyzeOptions{Language: "es", DetectLanguage: true})
 	if opts.DetectLanguage {
 		t.Fatal("DetectLanguage = true with an explicit language, want false")
 	}
 
-	opts = applyDefaults(ProcessOptions{})
+	opts = applyDefaults(AnalyzeOptions{})
 	if !opts.DetectLanguage {
 		t.Fatal("DetectLanguage = false without a language, want true")
+	}
+}
+
+func TestAnalyzeDoesNotRestoreRemovedFillers(t *testing.T) {
+	inputPath := filepath.Join(t.TempDir(), "input.mp4")
+	if err := os.WriteFile(inputPath, []byte("video"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	words := []transcription.Word{
+		{Word: "hello", Start: 1, End: 2},
+		{Word: "um", Start: 2.5, End: 3.2},
+		{Word: "world", Start: 3.7, End: 4.5},
+	}
+	transcriber := &fakeTranscriber{response: &transcription.Transcription{
+		Provider:    transcription.ProviderWhisperCPP,
+		FillerWords: transcription.FillerWords(words),
+		Segments:    transcription.SegmentWords(transcription.NonFillerWords(words)),
+	}}
+	pipeline := pipeline{
+		mediaProcessor: &fakeMediaProcessor{
+			durations: map[string]float64{inputPath: 6},
+			silences:  []ffmpeg.SilenceRange{{Start: 0, End: 1}, {Start: 2, End: 2.5}, {Start: 3.2, End: 3.7}, {Start: 4.5, End: 6}},
+		},
+		transcriber: transcriber,
+	}
+
+	result, err := pipeline.Analyze(context.Background(), AnalyzeOptions{InputPath: inputPath, Transcriber: transcriber})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Segments) != 2 {
+		t.Fatalf("segments = %#v, want only hello and world", result.Segments)
 	}
 }
