@@ -9,8 +9,9 @@ import (
 type Provider string
 
 const (
-	ProviderDeepgram   Provider = "deepgram"
-	ProviderWhisperCPP Provider = "whispercpp"
+	ProviderDeepgram       Provider = "deepgram"
+	ProviderWhisperCPP     Provider = "whispercpp"
+	ProviderCrisperWhisper Provider = "crisperwhisper"
 )
 
 type Transcriber interface {

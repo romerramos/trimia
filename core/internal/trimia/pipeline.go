@@ -160,7 +160,9 @@ func (p pipeline) Analyze(ctx context.Context, opts AnalyzeOptions) (*AnalysisRe
 	if len(cleanSegments) == 0 {
 		return nil, errors.New("no speech segments found")
 	}
-	if processOpts.RemoveSilence && transcript.Provider == transcription.ProviderWhisperCPP {
+	// Local transcribers' timestamps are checked against the audio level: this
+	// keeps speech they missed and splits segments at long pauses inside them.
+	if processOpts.RemoveSilence && transcript.Provider != transcription.ProviderDeepgram {
 		p.logf("detect silence: starting")
 		silences, err := p.mediaProcessor.DetectSilence(ctx, ffmpeg.DetectSilenceOptions{
 			AudioPath: audioPath,
